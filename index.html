@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ultima Underworld - Three.js reconstruction</title>
+  </head>
+  <body>
+    <main id="app">
+      <section id="game-shell" aria-label="Ultima Underworld game">
+        <canvas id="hud" width="320" height="200"></canvas>
+        <canvas id="interaction-overlay" width="320" height="200" aria-hidden="true"></canvas>
+        <div id="view"></div>
+        <div id="message">Loading the Stygian Abyss...</div>
+        <canvas id="message-bitmap" width="290" height="30" aria-hidden="true"></canvas>
+        <input id="quantity-input" type="number" min="1" inputmode="numeric" aria-label="Quantity to move" hidden>
+        <div id="crosshair" aria-hidden="true"></div>
+      </section>
+      <p id="instructions">WASD moves. Mouse looks. Right-click acts. T/G/L/F/U select modes. E uses. Q drops.</p>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

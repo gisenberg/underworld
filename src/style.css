@@ -1,0 +1,163 @@
+:root {
+  color: #d5c7a2;
+  background: #050608;
+  font-family: Georgia, "Times New Roman", serif;
+  font-synthesis: none;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  min-width: 320px;
+  min-height: 100%;
+  margin: 0;
+}
+
+body {
+  display: grid;
+  min-height: 100vh;
+  place-items: center;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 50% 35%, #17191e 0, #08090c 38rem, #020203 100%),
+    #050608;
+}
+
+#app {
+  display: grid;
+  justify-items: center;
+  gap: 1.25rem;
+  width: 100%;
+}
+
+#game-shell {
+  position: relative;
+  width: 960px;
+  height: 600px;
+  max-width: calc(100vw - 2rem);
+  max-height: calc((100vw - 2rem) * 0.625);
+  aspect-ratio: 8 / 5;
+  overflow: hidden;
+  background: #000;
+  box-shadow:
+    0 0 0 1px #33302d,
+    0 0 0 4px #0d0d0f,
+    0 1.5rem 5rem #000;
+  image-rendering: pixelated;
+}
+
+#hud {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+#interaction-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: pixelated;
+}
+
+#interaction-overlay[data-conversation="true"] {
+  z-index: 5;
+  pointer-events: auto;
+}
+
+#interaction-overlay[data-map-visible="true"] {
+  z-index: 5;
+  pointer-events: auto;
+}
+
+#view {
+  position: absolute;
+  top: 9.5%;
+  left: 16.25%;
+  z-index: 2;
+  width: 53.75%;
+  height: 56%;
+  overflow: hidden;
+  cursor: crosshair;
+  background: #000;
+}
+
+#view canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+}
+
+#crosshair {
+  position: absolute;
+  top: 37.5%;
+  left: 43.125%;
+  z-index: 4;
+  width: 3px;
+  height: 3px;
+  pointer-events: none;
+  background: #c5c5b1;
+  opacity: 0.65;
+  transform: translate(-50%, -50%);
+}
+
+#message {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+#message-bitmap {
+  position: absolute;
+  left: 4.6875%;
+  bottom: 0.5%;
+  z-index: 4;
+  width: 90.625%;
+  height: 15%;
+  image-rendering: pixelated;
+}
+
+#quantity-input {
+  position: absolute;
+  left: 5%;
+  bottom: 7%;
+  z-index: 6;
+  width: 22%;
+  border: 1px solid #75684b;
+  outline: none;
+  color: #d5c7a2;
+  background: #111218;
+  font: inherit;
+  image-rendering: pixelated;
+}
+
+#quantity-input[hidden] {
+  display: none;
+}
+
+#instructions {
+  margin: 0;
+  padding: 0 1rem;
+  color: #8c887f;
+  font-size: 0.9rem;
+  letter-spacing: 0.02em;
+  text-align: center;
+}
+
+@media (max-aspect-ratio: 8 / 6.8) {
+  #instructions {
+    display: none;
+  }
+}
