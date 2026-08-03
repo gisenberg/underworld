@@ -1,6 +1,7 @@
 import { defineConfig } from "vite";
 
 export default defineConfig({
+  base: "/underworld/",
   publicDir: "original/UW",
   build: {
     rollupOptions: {

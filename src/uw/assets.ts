@@ -95,9 +95,10 @@ export interface CritterTextures {
 }
 
 async function loadBytes(path: string): Promise<Uint8Array> {
-  const response = await fetch(path);
+  const assetUrl = `${import.meta.env.BASE_URL}${path.replace(/^\/+/, "")}`;
+  const response = await fetch(assetUrl);
   if (!response.ok) {
-    throw new Error(`Could not load ${path}: HTTP ${response.status}`);
+    throw new Error(`Could not load ${assetUrl}: HTTP ${response.status}`);
   }
   return new Uint8Array(await response.arrayBuffer());
 }
