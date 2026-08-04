@@ -124,6 +124,7 @@ async function start(): Promise<void> {
   const quantityInput = requiredElement<HTMLInputElement>("#quantity-input");
   const nativeSaveInput = requiredElement<HTMLInputElement>("#native-save-input");
   const nativeSaveImport = requiredElement<HTMLButtonElement>("#native-save-import");
+  const diagnosticCopy = requiredElement<HTMLButtonElement>("#diagnostic-copy");
   const nativeSaveStatus = requiredElement<HTMLElement>("#native-save-status");
   const message = requiredElement<HTMLElement>("#message");
   const messageBitmap = requiredElement<HTMLCanvasElement>("#message-bitmap");
@@ -1041,6 +1042,34 @@ async function start(): Promise<void> {
     F5: "attack",
     F6: "use",
   };
+  // Copies the exact camera and lighting state so a rendering report can be
+  // reproduced without guessing at the location. Reached from the backquote
+  // key and from the button beside the native-save import, and the payload is
+  // also shown beside that button because clipboard access can be denied
+  // outside a secure context.
+  const copyDiagnostic = (): void => {
+    const diagnostic = JSON.stringify({
+      level: currentRuntime ? currentRuntime.assets.level.index : -1,
+      worldX: Number(view.dataset.worldX),
+      mapY: Number(view.dataset.mapY),
+      height: Number(view.dataset.height),
+      viewWorldX: Number(view.dataset.viewWorldX),
+      viewMapY: Number(view.dataset.viewMapY),
+      viewHeight: Number(view.dataset.viewHeight),
+      yaw: Number(view.dataset.viewYaw),
+      pitch: Number(view.dataset.viewPitch),
+      lightProfile: Number(view.dataset.lightProfile ?? 0),
+      monochrome: view.dataset.monochrome === "true",
+      terrain: view.dataset.terrain ?? "",
+    });
+    nativeSaveStatus.dataset.error = "false";
+    nativeSaveStatus.textContent = diagnostic;
+    navigator.clipboard.writeText(diagnostic).then(
+      () => postBitmapMessage(message, "Diagnostic copied to clipboard."),
+      () => postBitmapMessage(message, "Clipboard denied; the diagnostic is shown below the view."),
+    );
+  };
+  diagnosticCopy.addEventListener("click", copyDiagnostic);
   window.addEventListener("keydown", (event) => {
     if (player.remoteViewActive) {
       if (player.remoteViewCancelable && !event.repeat) {
@@ -1083,29 +1112,8 @@ async function start(): Promise<void> {
     if (event.code === "F10") interaction.makeCamp();
     if (["F1", "F7", "F8", "F9", "F10"].includes(event.code)) event.preventDefault();
     if (event.code === "Backquote") {
-      // Diagnostic hotkey: copies the exact camera and lighting state so a
-      // rendering report can be reproduced without guessing at the location.
       event.preventDefault();
-      const diagnostic = JSON.stringify({
-        level: currentRuntime.assets.level.index,
-        worldX: Number(view.dataset.worldX),
-        mapY: Number(view.dataset.mapY),
-        height: Number(view.dataset.height),
-        viewWorldX: Number(view.dataset.viewWorldX),
-        viewMapY: Number(view.dataset.viewMapY),
-        viewHeight: Number(view.dataset.viewHeight),
-        yaw: Number(view.dataset.viewYaw),
-        pitch: Number(view.dataset.viewPitch),
-        lightProfile: Number(view.dataset.lightProfile ?? 0),
-        monochrome: view.dataset.monochrome === "true",
-        terrain: view.dataset.terrain ?? "",
-      });
-      navigator.clipboard.writeText(diagnostic).then(
-        () => postBitmapMessage(message, "Diagnostic copied to clipboard."),
-        // Clipboard access can be denied outside a secure context, so fall
-        // back to showing the payload for manual copying.
-        () => postBitmapMessage(message, diagnostic),
-      );
+      copyDiagnostic();
       return;
     }
     const mode = modeKeys[event.code];
