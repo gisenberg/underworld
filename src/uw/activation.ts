@@ -79,6 +79,7 @@ export interface ActivationCallbacks {
   launchProjectile?(event: ProjectileTrapEvent): void;
   castSpell?(major: number, minor: number, trap: LevelObject): void;
   doTrap?(action: number, owner: number, trap: LevelObject): void;
+  explodeBook?(): void;
   remoteView?(trap: LevelObject): void;
   trespass?(owner: number): readonly LevelObject[];
   endGame?(): void;
@@ -607,10 +608,11 @@ export class ActivationSystem {
         }
         if (trap.quality === 0x18) this.activateBullfrogTrap(trap, context);
         if (trap.quality === 0x28) this.activateEmeraldPuzzle(trap, context);
+        if (trap.quality === 0x29) this.callbacks.explodeBook?.();
         if (trap.quality === 0x2a) this.callbacks.talkToIdentity?.(25);
         if (trap.quality === 0x32) this.callbacks.talkToObject?.(251, 216);
         if (trap.quality === 0x39) this.callbacks.playCutscene?.(3);
-        if (trap.quality >= 0x3c && trap.quality <= 0x3e) {
+        if (trap.quality >= 0x3c && trap.quality <= 0x3e && !context.triggeredObject) {
           const quakeType = trap.quality - 0x3b;
           this.callbacks.quake?.((quakeType & 1) !== 0, (quakeType & 2) !== 0 ? trap.owner : undefined);
         }

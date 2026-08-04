@@ -1,3 +1,5 @@
+import { ShapeUtils, Vector2 } from "three";
+
 export interface ModelVertex {
   x: number;
   y: number;
@@ -13,6 +15,15 @@ export interface ModelTriangle {
   colorIndex: number;
   faceKind: "palette" | "texture" | "tmap";
   textureNumber?: number;
+  visibilityPlanes?: ModelVisibilityPlane[];
+}
+
+export interface ModelVisibilityPlane {
+  normal: [number, number, number];
+  // The executable adds this vector to the camera position before the
+  // plane dot product, so the corresponding point on the plane is -offset.
+  offset: [number, number, number];
+  visibleSide: -1 | 1;
 }
 
 export interface BuiltInModel {
@@ -106,20 +117,90 @@ function cloneFaceVertex(
   return vertex;
 }
 
+function modelVertexKey(vertex: ModelVertex): string {
+  return `${vertex.x},${vertex.y},${vertex.z},${vertex.u},${vertex.v},${vertex.shadeDark ?? -1}`;
+}
+
+function polygonProjection(vertices: ModelVertex[]): Vector2[] {
+  // Project onto the dominant component of Newell's polygon normal so the
+  // executable's non-axis-aligned and concave faces tessellate stably.
+  let normalX = 0;
+  let normalY = 0;
+  let normalZ = 0;
+  for (let index = 0; index < vertices.length; index += 1) {
+    const current = vertices[index]!;
+    const next = vertices[(index + 1) % vertices.length]!;
+    normalX += (current.y - next.y) * (current.z + next.z);
+    normalY += (current.z - next.z) * (current.x + next.x);
+    normalZ += (current.x - next.x) * (current.y + next.y);
+  }
+  const dominantAxis = Math.abs(normalX) >= Math.abs(normalY) && Math.abs(normalX) >= Math.abs(normalZ)
+    ? 0
+    : Math.abs(normalY) >= Math.abs(normalZ)
+      ? 1
+      : 2;
+  return vertices.map((vertex) => (
+    dominantAxis === 0
+      ? new Vector2(vertex.y, vertex.z)
+      : dominantAxis === 1
+        ? new Vector2(vertex.x, vertex.z)
+        : new Vector2(vertex.x, vertex.y)
+  ));
+}
+
+function triangulatePolygon(vertices: ModelVertex[]): Array<[number, number, number]> {
+  const projected = polygonProjection(vertices);
+  const polygonArea = ShapeUtils.area(projected);
+  if (Math.abs(polygonArea) < 1e-12) {
+    return Array.from({ length: vertices.length - 2 }, (_, index) => [0, index + 1, index + 2]);
+  }
+  const winding = Math.sign(polygonArea);
+  const convex = projected.every((current, index) => {
+    const previous = projected[(index + projected.length - 1) % projected.length]!;
+    const next = projected[(index + 1) % projected.length]!;
+    const corner = (current.x - previous.x) * (next.y - current.y) -
+      (current.y - previous.y) * (next.x - current.x);
+    return Math.abs(corner) < 1e-12 || Math.sign(corner) === winding;
+  });
+  if (convex) {
+    let first = 0;
+    for (let index = 1; index < vertices.length; index += 1) {
+      if (modelVertexKey(vertices[index]!) < modelVertexKey(vertices[first]!)) first = index;
+    }
+    return Array.from({ length: vertices.length - 2 }, (_, index) => [
+      first,
+      (first + index + 1) % vertices.length,
+      (first + index + 2) % vertices.length,
+    ]);
+  }
+  return ShapeUtils.triangulateShape(projected, []).map((face) => {
+    const first = face[0]!;
+    const second = face[1]!;
+    const third = face[2]!;
+    const a = projected[first]!;
+    const b = projected[second]!;
+    const c = projected[third]!;
+    const triangleArea = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    return triangleArea * polygonArea < 0 ? [first, third, second] : [first, second, third];
+  });
+}
+
 function addPolygon(
   triangles: ModelTriangle[],
   vertices: ModelVertex[],
   colorIndex: number,
   faceKind: ModelTriangle["faceKind"],
   textureNumber?: number,
+  visibilityPlanes?: ModelVisibilityPlane[],
 ): void {
   if (vertices.length < 3) return;
-  for (let index = 1; index < vertices.length - 1; index += 1) {
-    triangles.unshift({
-      vertices: [vertices[0]!, vertices[index]!, vertices[index + 1]!],
+  for (const [first, second, third] of triangulatePolygon(vertices)) {
+    triangles.push({
+      vertices: [vertices[first]!, vertices[second]!, vertices[third]!],
       colorIndex,
       faceKind,
       ...(textureNumber === undefined ? {} : { textureNumber }),
+      ...(visibilityPlanes?.length ? { visibilityPlanes: [...visibilityPlanes] } : {}),
     });
   }
 }
@@ -128,6 +209,66 @@ function requireVertex(vertices: ModelVertex[], index: number): ModelVertex {
   const vertex = vertices[index];
   if (!vertex) throw new Error(`Built-in model references undefined vertex ${index}`);
   return vertex;
+}
+
+function normalizedTriangleOrder(vertices: readonly ModelVertex[]): string {
+  const keys = vertices.map(modelVertexKey);
+  const rotations = [
+    `${keys[0]}|${keys[1]}|${keys[2]}`,
+    `${keys[1]}|${keys[2]}|${keys[0]}`,
+    `${keys[2]}|${keys[0]}|${keys[1]}`,
+  ];
+  rotations.sort();
+  return rotations[0]!;
+}
+
+function equivalentFacePlaneBranches(
+  visibleTriangles: ModelTriangle[],
+  alternativeTriangles: ModelTriangle[],
+): boolean {
+  // Some face-plane skip targets contain the same polygon list with reversed
+  // winding. A two-sided surface is exactly equivalent and avoids z-fighting.
+  if (visibleTriangles.length !== alternativeTriangles.length) return false;
+  const faceKinds = (triangles: ModelTriangle[]): string[] => triangles.map((triangle) => (
+    `${triangle.faceKind}:${triangle.colorIndex}:${triangle.textureNumber ?? -1}`
+  )).sort();
+  if (faceKinds(visibleTriangles).join("|") !== faceKinds(alternativeTriangles).join("|")) return false;
+  const vertexKeys = (triangles: ModelTriangle[]): string[] => [...new Set(
+    triangles.flatMap((triangle) => triangle.vertices.map(modelVertexKey)),
+  )].sort();
+  return vertexKeys(visibleTriangles).join("|") === vertexKeys(alternativeTriangles).join("|");
+}
+
+function collapseEquivalentFacePlaneBranches(triangles: ModelTriangle[]): ModelTriangle[] {
+  const groups = new Map<string, ModelTriangle[]>();
+  for (const triangle of triangles) {
+    const key = [
+      triangle.faceKind,
+      triangle.colorIndex,
+      triangle.textureNumber ?? -1,
+      ...triangle.vertices.map(modelVertexKey).sort(),
+    ].join("|");
+    const group = groups.get(key) ?? [];
+    group.push(triangle);
+    groups.set(key, group);
+  }
+  const removed = new Set<ModelTriangle>();
+  for (const group of groups.values()) {
+    if (group.length !== 2) continue;
+    const [first, second] = group as [ModelTriangle, ModelTriangle];
+    const firstPlane = first.visibilityPlanes?.length === 1 ? first.visibilityPlanes[0] : undefined;
+    const secondPlane = second.visibilityPlanes?.length === 1 ? second.visibilityPlanes[0] : undefined;
+    if (!firstPlane || !secondPlane || firstPlane.visibleSide === secondPlane.visibleSide) continue;
+    if (firstPlane.normal.some((value, axis) => value !== secondPlane.normal[axis])) continue;
+    if (firstPlane.offset.some((value, axis) => value !== secondPlane.offset[axis])) continue;
+    const reversedSecond = [second.vertices[0], second.vertices[2], second.vertices[1]];
+    if (normalizedTriangleOrder(first.vertices) !== normalizedTriangleOrder(reversedSecond)) continue;
+    const keep = firstPlane.visibleSide === 1 ? first : second;
+    const discard = keep === first ? second : first;
+    delete keep.visibilityPlanes;
+    removed.add(discard);
+  }
+  return triangles.filter((triangle) => !removed.has(triangle));
 }
 
 function storeVertex(vertices: ModelVertex[], index: number, vertex: ModelVertex): void {
@@ -142,15 +283,26 @@ function parseNode(
   modelState: { origin: [number, number, number] },
   initialColor: number,
   recursionDepth = 0,
+  inheritedVisibilityPlanes: ModelVisibilityPlane[] = [],
+  initialFlatShade = 0,
+  initialGouraudShading = false,
 ): void {
   if (recursionDepth > 64) throw new Error(`Built-in model ${modelIndex} exceeds the node recursion limit`);
   let color = initialColor;
-  let flatShade = 0;
-  let gouraudShading = false;
+  let flatShade = initialFlatShade;
+  let gouraudShading = initialGouraudShading;
   let commandCount = 0;
+  const visibilityPlanes: Array<{ end: number; plane: ModelVisibilityPlane }> = [];
+  const activeVisibilityPlanes = (): ModelVisibilityPlane[] => [
+    ...inheritedVisibilityPlanes,
+    ...visibilityPlanes.map(({ plane }) => plane),
+  ];
 
   while (true) {
     if (++commandCount > 20_000) throw new Error(`Built-in model ${modelIndex} does not terminate`);
+    for (let index = visibilityPlanes.length - 1; index >= 0; index -= 1) {
+      if (reader.position >= visibilityPlanes[index]!.end) visibilityPlanes.splice(index, 1);
+    }
     const command = reader.word();
     if (command === 0x0000) return;
 
@@ -165,7 +317,18 @@ function parseNode(
       const relative = reader.word();
       const returnPosition = reader.position;
       reader.seek(returnPosition - ((-relative) & 0xffff));
-      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
+      parseNode(
+        reader,
+        modelIndex,
+        vertices,
+        triangles,
+        modelState,
+        color,
+        recursionDepth + 1,
+        activeVisibilityPlanes(),
+        flatShade,
+        gouraudShading,
+      );
       reader.seek(returnPosition);
     } else if (command === 0x007a) {
       const vertex = { x: reader.fixed(), y: reader.fixed(), z: reader.fixed(), u: 0, v: 0 };
@@ -201,20 +364,53 @@ function parseNode(
       source.variableCeiling = true;
       storeVertex(vertices, destination, source);
     } else if (command === 0x0058) {
-      reader.word();
-      for (let index = 0; index < 6; index += 1) reader.fixed();
+      const skipLength = reader.word();
+      const normal: [number, number, number] = [0, 0, 0];
+      const offset: [number, number, number] = [0, 0, 0];
+      // The arbitrary-plane record stores its pairs in source X, Z, Y order.
+      for (const axis of [0, 2, 1]) {
+        normal[axis] = reader.fixed();
+        offset[axis] = reader.fixed();
+      }
+      visibilityPlanes.push({ end: reader.position + skipLength, plane: { normal, offset, visibleSide: 1 } });
     } else if (command === 0x0064 || command === 0x0066 || command === 0x0068) {
-      reader.word(); reader.fixed(); reader.fixed();
+      const skipLength = reader.word();
+      const normalValue = reader.fixed();
+      const pointValue = reader.fixed();
+      const axis = command === 0x0064 ? 0 : command === 0x0068 ? 1 : 2;
+      const normal: [number, number, number] = [0, 0, 0];
+      const offset: [number, number, number] = [0, 0, 0];
+      normal[axis] = normalValue;
+      offset[axis] = pointValue;
+      visibilityPlanes.push({ end: reader.position + skipLength, plane: { normal, offset, visibleSide: 1 } });
     } else if (command === 0x005e || command === 0x0060 || command === 0x0062) {
-      reader.word();
-      for (let index = 0; index < 4; index += 1) reader.fixed();
+      const skipLength = reader.word();
+      const firstNormal = reader.fixed();
+      const firstPoint = reader.fixed();
+      const secondNormal = reader.fixed();
+      const secondPoint = reader.fixed();
+      const axes = command === 0x005e ? [2, 1] : command === 0x0060 ? [0, 1] : [0, 2];
+      const normal: [number, number, number] = [0, 0, 0];
+      const offset: [number, number, number] = [0, 0, 0];
+      normal[axes[0]!] = firstNormal;
+      offset[axes[0]!] = firstPoint;
+      normal[axes[1]!] = secondNormal;
+      offset[axes[1]!] = secondPoint;
+      visibilityPlanes.push({ end: reader.position + skipLength, plane: { normal, offset, visibleSide: 1 } });
     } else if (command === 0x007e) {
       const count = reader.word();
       const polygon: ModelVertex[] = [];
       for (let index = 0; index < count; index += 1) {
         polygon.push(cloneFaceVertex(requireVertex(vertices, reader.vertexNumber()), gouraudShading, flatShade));
       }
-      addPolygon(triangles, polygon, color, "palette");
+      addPolygon(
+        triangles,
+        polygon,
+        color,
+        "palette",
+        undefined,
+        activeVisibilityPlanes(),
+      );
     } else if (command === 0x00a8 || command === 0x00b4 || command === 0x00ce) {
       const textureNumber = command === 0x00a8 ? reader.word() : undefined;
       const count = reader.word();
@@ -228,7 +424,14 @@ function parseNode(
           reader.textureCoordinate(),
         ));
       }
-      addPolygon(triangles, polygon, color, command === 0x00a8 ? "texture" : "tmap", textureNumber);
+      addPolygon(
+        triangles,
+        polygon,
+        color,
+        command === 0x00a8 ? "texture" : "tmap",
+        textureNumber,
+        activeVisibilityPlanes(),
+      );
     } else if (command === 0x00a0) {
       const textureNumber = reader.word();
       const coordinates = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
@@ -239,7 +442,14 @@ function parseNode(
         u,
         v,
       ));
-      addPolygon(triangles, polygon, color, "texture", textureNumber);
+      addPolygon(
+        triangles,
+        polygon,
+        color,
+        "texture",
+        textureNumber,
+        activeVisibilityPlanes(),
+      );
     } else if (command === 0x0006 || command === 0x000c || command === 0x000e || command === 0x0010) {
       if (command === 0x0006) { reader.fixed(); reader.fixed(); }
       for (let index = 0; index < 4; index += 1) reader.fixed();
@@ -247,9 +457,31 @@ function parseNode(
       const right = reader.word() + reader.position;
       const returnPosition = reader.position;
       reader.seek(left);
-      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
+      parseNode(
+        reader,
+        modelIndex,
+        vertices,
+        triangles,
+        modelState,
+        color,
+        recursionDepth + 1,
+        activeVisibilityPlanes(),
+        flatShade,
+        gouraudShading,
+      );
       reader.seek(right);
-      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
+      parseNode(
+        reader,
+        modelIndex,
+        vertices,
+        triangles,
+        modelState,
+        color,
+        recursionDepth + 1,
+        activeVisibilityPlanes(),
+        flatShade,
+        gouraudShading,
+      );
       reader.seek(returnPosition);
     } else if (command === 0x0014) {
       reader.vertexNumber();
@@ -274,8 +506,48 @@ function parseNode(
     } else if (command === 0x0040) {
       gouraudShading = false;
     } else if (command === 0x0048) {
-      // Portcullis face-shading control with one vertex reference.
-      reader.vertexNumber();
+      // The visible face-plane path reaches this signed jump and skips the
+      // alternate list. The hidden path skips directly to the current reader
+      // position, so decode that fall-through list with the plane side flipped.
+      const relative = reader.word();
+      const branchStart = reader.position;
+      const branchTarget = branchStart + (relative & 0x8000 ? relative - 0x10000 : relative);
+      const facePlaneBranch = visibilityPlanes.find(({ end }) => end === branchStart);
+      if (facePlaneBranch && branchTarget > branchStart) {
+        const visibleTriangles = triangles.filter((triangle) => (
+          triangle.visibilityPlanes?.includes(facePlaneBranch.plane)
+        ));
+        const alternativeTriangles: ModelTriangle[] = [];
+        const alternativePlanes = [
+          ...inheritedVisibilityPlanes,
+          ...visibilityPlanes
+            .filter((entry) => entry !== facePlaneBranch)
+            .map(({ plane }) => plane),
+          { ...facePlaneBranch.plane, visibleSide: -facePlaneBranch.plane.visibleSide as -1 | 1 },
+        ];
+        reader.seek(branchStart);
+        parseNode(
+          reader,
+          modelIndex,
+          vertices,
+          alternativeTriangles,
+          modelState,
+          color,
+          recursionDepth + 1,
+          alternativePlanes,
+          flatShade,
+          gouraudShading,
+        );
+        if (equivalentFacePlaneBranches(visibleTriangles, alternativeTriangles)) {
+          for (const triangle of visibleTriangles) {
+            triangle.visibilityPlanes = triangle.visibilityPlanes?.filter((plane) => plane !== facePlaneBranch.plane);
+            if (triangle.visibilityPlanes?.length === 0) delete triangle.visibilityPlanes;
+          }
+        } else {
+          triangles.push(...alternativeTriangles);
+        }
+      }
+      reader.seek(branchTarget);
     } else if (command === 0x0016) {
       reader.vertexNumber();
       color = paletteIndex(modelIndex, reader.word());
@@ -284,7 +556,18 @@ function parseNode(
       const relative = reader.word();
       const returnPosition = reader.position;
       reader.seek(returnPosition + relative);
-      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
+      parseNode(
+        reader,
+        modelIndex,
+        vertices,
+        triangles,
+        modelState,
+        color,
+        recursionDepth + 1,
+        activeVisibilityPlanes(),
+        flatShade,
+        gouraudShading,
+      );
       reader.seek(returnPosition);
     } else {
       throw new Error(`Unsupported UW1 model command 0x${command.toString(16).padStart(4, "0")} in model ${modelIndex}`);
@@ -315,7 +598,12 @@ export function parseBuiltInModels(executable: Uint8Array): BuiltInModel[] {
     const triangles: ModelTriangle[] = [];
     const modelState = { origin: [0, 0, 0] as [number, number, number] };
     parseNode(reader, modelIndex, [], triangles, modelState, 0);
-    return { index: modelIndex, extents, origin: modelState.origin, triangles };
+    return {
+      index: modelIndex,
+      extents,
+      origin: modelState.origin,
+      triangles: collapseEquivalentFacePlaneBranches(triangles),
+    };
   });
 }
 

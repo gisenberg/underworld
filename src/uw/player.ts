@@ -5,6 +5,7 @@ import { SkillRollResult, skillRoll } from "./combat";
 import { emptySourceEquipmentEffects, type SourceEquipmentEffects } from "./enchantment";
 import { sourceScaledDamage } from "./game-data";
 import { sourceRandomInteger, sourceRandomMask, sourceRandomModulo } from "./rng";
+import { sourceRendererProjectionFocal } from "./rendering";
 
 const PLAYER_RADIUS = 2 / 8;
 export const SOURCE_PLAYER_EYE_HEIGHT = 0xa4 / 0x100;
@@ -18,7 +19,7 @@ const SOURCE_CAMERA_COORDINATE_SCALE = 1 / 0x100;
 const SOURCE_ROAMING_SIGHT_PITCH = -0x400 / 0x7fff * Math.PI;
 const SOURCE_SWIMMING_FORWARD_SPEED = Math.trunc(0x3ac * 3 / 10);
 const SOURCE_CAMERA_ANGLE_SCALE = Math.PI / 0x7fff;
-const SOURCE_PIT_HZ = 255.9927;
+export const SOURCE_PIT_HZ = 255.9927;
 export const SOURCE_GAME_OBJECT_TICK_SECONDS = 0x19 / SOURCE_PIT_HZ;
 export const SOURCE_INITIAL_GAME_CLOCK = 0x010b3000;
 export const SOURCE_GAME_CLOCK_UNITS_PER_SECOND = 0x400;
@@ -34,8 +35,11 @@ const SOURCE_BACKWARD_MOMENTUM = 0xbc;
 const SOURCE_STRAFE_MOMENTUM = 0xeb;
 const SOURCE_MOTION_HZ = 16;
 const SOURCE_FORWARD_SPEED = 2.4;
-const SOURCE_CAMERA_HORIZONTAL_FOV = Math.PI / 2;
-const SOURCE_CAMERA_CENTRE_Y = 64;
+// UW.EXE starts with full-screen 0xA0/0x64 projection values, then rewrites
+// this dungeon viewport's live focal and centre globals to 86/56/86/56.
+export const SOURCE_CAMERA_FOCAL_X = 0x56;
+export const SOURCE_CAMERA_FOCAL_Y = 0x38;
+const SOURCE_CAMERA_CENTRE_Y = 0x38;
 const SOURCE_KEYBOARD_WALK_SCALE = 0x32 / 0x70;
 const SOURCE_TURN_STEP = 0x0f;
 const SOURCE_KEYBOARD_TURN_RAW = 0x5a;
@@ -129,11 +133,12 @@ export function configureSourceCameraProjection(
   width: number,
   height: number,
 ): void {
+  const focal = sourceRendererProjectionFocal(SOURCE_CAMERA_FOCAL_X, SOURCE_CAMERA_FOCAL_Y);
   camera.aspect = width / height;
-  camera.fov = THREE.MathUtils.radToDeg(
-    2 * Math.atan(Math.tan(SOURCE_CAMERA_HORIZONTAL_FOV / 2) * height / width),
-  );
+  camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(height / (2 * focal.y)));
   camera.updateProjectionMatrix();
+  camera.projectionMatrix.elements[0] = 2 * focal.x / width;
+  camera.projectionMatrix.elements[5] = 2 * focal.y / height;
   camera.projectionMatrix.elements[9] = 2 * (SOURCE_CAMERA_CENTRE_Y - height / 2) / height;
   camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
 }

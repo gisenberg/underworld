@@ -800,9 +800,19 @@ describe("source-backed object activation", () => {
     const source = object(1, 0x100, { specialLink: 2 });
     const trigger = object(2, 0x1a2, { flags: 7, specialLink: 3 });
     const trap = object(3, 0x183, { flags: 1, quality: 42 });
+    const critter = object(4, 0x41);
+    const pressure = object(300, 0x1a0, {
+      tileX: 0,
+      tileY: 0,
+      x: 3,
+      y: 3,
+      flags: 6,
+      enchanted: true,
+      specialLink: 3,
+    });
     const identities: number[] = [];
     const quakes: Array<{ shake: boolean; bounceIntensity?: number }> = [];
-    const activation = new ActivationSystem(level(source, trigger, trap), new FakeWorld([]), strings(), {
+    const activation = new ActivationSystem(level(source, trigger, trap, critter, pressure), new FakeWorld([]), strings(), {
       showMessage: () => undefined,
       teleport: () => undefined,
       talkToIdentity: (whoAmI) => identities.push(whoAmI),
@@ -817,6 +827,8 @@ describe("source-backed object activation", () => {
     trap.owner = 33;
     expect(activation.useObject(source, undefined, [])).toBe(true);
     expect(quakes.at(-1)).toEqual({ shake: true, bounceIntensity: 33 });
+    activation.updateObjectPosition(critter, 0.4375, 0.4375, 0);
+    expect(quakes).toHaveLength(2);
   });
 
   it("targets the exact source jailor record and identity from do-trap action 50", () => {
@@ -847,6 +859,21 @@ describe("source-backed object activation", () => {
 
     expect(activation.useObject(source, undefined, [])).toBe(true);
     expect(cutscenes).toEqual([3]);
+  });
+
+  it("runs the player-tile exploding-book search from do-trap action 41", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
+    const trap = object(3, 0x183, { quality: 41 });
+    let explosions = 0;
+    const activation = new ActivationSystem(level(source, trigger, trap), new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      explodeBook: () => { explosions += 1; },
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(explosions).toBe(1);
   });
 
   it("runs the source platform and level-four Bullfrog do-trap actions", () => {

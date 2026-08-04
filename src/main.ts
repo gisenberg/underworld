@@ -497,6 +497,7 @@ async function start(): Promise<void> {
         return runtime.worldObjects.reportTrespass(position.worldX, position.mapY, owner);
       },
       endGame: () => endGameHandler(),
+      explodeBook: () => { interaction?.triggerExplodingBook(); },
       talkToIdentity: (whoAmI) => interaction?.startTemporaryConversation(whoAmI),
       talkToObject: (listIndex, whoAmI) => {
         const object = assets.level.objectTable[listIndex];
@@ -556,6 +557,7 @@ async function start(): Promise<void> {
       currentRuntime = nextRuntime;
       scene.add(currentRuntime.meshes.group, currentRuntime.worldObjects.group);
       player.setLevel(currentRuntime.assets.level);
+      paletteLighting.setLevel(currentRuntime.assets.level);
       interaction.changeWorld(
         currentRuntime.worldObjects,
         currentRuntime.activation,
@@ -614,6 +616,7 @@ async function start(): Promise<void> {
     VIEW_HEIGHT,
     currentRuntime.assets.palettes,
     currentRuntime.assets.lighting,
+    currentRuntime.assets.level,
     sourceRandom,
   );
   new BitmapMessageRenderer(messageBitmap, message, currentRuntime.assets.messageFont);

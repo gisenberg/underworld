@@ -59,6 +59,7 @@ import {
   sourceLightQualityDecrement,
   sourceFountainUseStringIndex,
   sourceAnimatedFountainTarget,
+  sourceExplodingBookAtPlayerTile,
   sourceUsePostProcessing,
   SOURCE_HALLUCINATION_DURATION,
   sourceMaintainedSpellCount,
@@ -79,6 +80,16 @@ import { compositeCutsceneFrame } from "./presentation";
 import { UW1_SPELLS } from "./spells";
 
 describe("UW1 weapon presentation", () => {
+  it("finds only the source exploding book on the player's current tile", () => {
+    const objects = [
+      { itemId: 0x114, tileX: 12, tileY: 8 },
+      { itemId: 0x114, tileX: 13, tileY: 8 },
+      { itemId: 0x115, tileX: 12, tileY: 8 },
+    ] as LevelObject[];
+    expect(sourceExplodingBookAtPlayerTile(objects, 12.75, 8.125)).toBe(objects[0]);
+    expect(sourceExplodingBookAtPlayerTile(objects, 11.99, 8.125)).toBeUndefined();
+  });
+
   it("uses the source status counter and sleep formula for equipped light quality", () => {
     expect(SOURCE_HALLUCINATION_DURATION).toBe(63);
     expect(sourceMaintainedSpellCount(["light", "speed", "hallucination"])).toBe(2);

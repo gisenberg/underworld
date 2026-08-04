@@ -44,10 +44,47 @@ describe("UW1 level geometry", () => {
       const geometry = (child as THREE.Mesh).geometry;
       const positions = geometry.getAttribute("position");
       const sourceTiles = geometry.getAttribute("sourceTile");
+      const sourceFaces = geometry.getAttribute("sourceFace");
+      const sourceCeilings = geometry.getAttribute("sourceCeiling");
+      const sourceWallEndpoints = geometry.getAttribute("sourceWallEndpoints");
+      const sourceWallHeights = geometry.getAttribute("sourceWallHeights");
+      const sourceRasterPolygon = geometry.getAttribute("sourceRasterPolygon");
       expect(sourceTiles.count).toBe(positions.count);
+      expect(sourceFaces.count).toBe(positions.count);
+      expect(sourceCeilings.count).toBe(positions.count);
+      expect(sourceWallEndpoints.count).toBe(positions.count);
+      expect(sourceWallHeights.count).toBe(positions.count);
+      expect(sourceRasterPolygon.count).toBe(positions.count);
       for (let vertex = 0; vertex < sourceTiles.count; vertex += 1) {
         expect(sourceTiles.getX(vertex)).toBe(sourceX);
         expect(sourceTiles.getY(vertex)).toBe(sourceY);
+      }
+      if (child.name.startsWith("w:")) {
+        expect(new Set(Array.from({ length: sourceCeilings.count }, (_, vertex) =>
+          sourceCeilings.getX(vertex)))).toEqual(new Set([0]));
+        expect(new Set(Array.from({ length: sourceFaces.count }, (_, vertex) =>
+          sourceFaces.getX(vertex)))).toEqual(new Set([1, 2, 3, 4]));
+        expect(Array.from({ length: sourceWallHeights.count }, (_, vertex) =>
+          sourceWallHeights.getZ(vertex)).some((height) => height === 4)).toBe(true);
+        expect(Array.from({ length: sourceRasterPolygon.count }, (_, vertex) =>
+          sourceRasterPolygon.getX(vertex)).some((value) => value === 1)).toBe(true);
+      } else {
+        const expectedCeiling = child.name.startsWith("c:") ? 1 : 0;
+        for (let vertex = 0; vertex < sourceFaces.count; vertex += 1) {
+          expect(sourceFaces.getX(vertex)).toBe(0);
+          expect(sourceCeilings.getX(vertex)).toBe(expectedCeiling);
+          expect(sourceRasterPolygon.getX(vertex)).toBe(1);
+        }
+        if (expectedCeiling === 1) {
+          const uvs = geometry.getAttribute("uv");
+          expect(Array.from({ length: 6 }, (_, vertex) => [
+            uvs.getX(vertex),
+            uvs.getY(vertex),
+          ])).toEqual([
+            [0, 0], [0, 1], [1, 1],
+            [0, 0], [1, 1], [1, 0],
+          ]);
+        }
       }
     }
   });

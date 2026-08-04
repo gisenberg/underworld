@@ -12,6 +12,10 @@ import {
 import { SkillRollResult, criticalDamage, flankingBonus, skillRoll } from "./combat";
 import { UW1_MODEL_BY_ITEM, type BuiltInModel } from "./models";
 import {
+  injectSourceModelVisibility,
+  SOURCE_MODEL_VISIBILITY_KEY,
+} from "./model-shader";
+import {
   sourceRandomMask,
   sourceRandomInteger,
   sourceRandomModulo,
@@ -34,18 +38,20 @@ import {
   type LevelObject,
   type Tile,
 } from "./formats";
-import { SOURCE_PLAYER_STATUS_TICK_SECONDS } from "./player";
+import { SOURCE_PIT_HZ, SOURCE_PLAYER_STATUS_TICK_SECONDS } from "./player";
 
 const DOOR_FIRST = 0x140;
 const DOOR_LAST = 0x14f;
+const MOVING_DOOR_ID = 0x1cf;
 const PORTCULLIS_STYLE = 6;
 const SECRET_DOOR_STYLE = 7;
 const PILLAR_ID = 0x160;
 const BRIDGE_ID = 0x164;
 const DOOR_WIDTH = 1 / 2;
 const DOOR_HEIGHT = 13 / 16;
-const DOOR_TRAVEL_SECONDS = 1.3;
-const PORTCULLIS_LIFT = 11 / 12;
+const DOOR_FRAME_SECONDS = 64 / SOURCE_PIT_HZ;
+const DOOR_OPEN_ANGLE = 5 * 0x1000 * Math.PI * 2 / 0x10000;
+const PORTCULLIS_LIFT = 4 * 0x30 / 0x100;
 const OBJECT_SIZE = 0.25;
 const DECAL_SIZE = 1 / 8;
 const INTERACTION_REACH = 1.5;
@@ -137,8 +143,11 @@ interface DoorRuntime {
   openingSign: number;
   floorHeight: number;
   portcullis: boolean;
+  style: number;
   openness: number;
   target: number;
+  frameCount: number;
+  frameElapsed: number;
 }
 
 interface CritterRuntime {
@@ -1196,11 +1205,14 @@ export function sourceFindTilePath(
   return path;
 }
 
-function basicMaterial(texture: THREE.Texture, transparent: boolean): THREE.MeshBasicMaterial {
+function basicMaterial(texture: THREE.Texture, cutout: boolean): THREE.MeshBasicMaterial {
   return new THREE.MeshBasicMaterial({
     map: texture,
-    transparent,
-    alphaTest: transparent ? 0.1 : 0,
+    // Source art is binary indexed transparency. Keeping cutouts in the
+    // opaque queue makes the colour, palette-index, and shade passes share
+    // identical depth ordering while alphaTest still removes index zero.
+    transparent: false,
+    alphaTest: cutout ? 0.1 : 0,
     depthWrite: true,
     fog: true,
     side: THREE.DoubleSide,
@@ -1362,7 +1374,7 @@ export function hasTileLineOfSight(
 }
 
 function isDoor(object: LevelObject): boolean {
-  return object.itemId >= DOOR_FIRST && object.itemId <= DOOR_LAST;
+  return (object.itemId >= DOOR_FIRST && object.itemId <= DOOR_LAST) || object.itemId === MOVING_DOOR_ID;
 }
 
 function isDecal(object: LevelObject): boolean {
@@ -1395,7 +1407,7 @@ function addOrdinarySprite(
 
   const material = new THREE.SpriteMaterial({
     map: texture,
-    transparent: true,
+    transparent: false,
     alphaTest: 0.1,
     depthWrite: true,
     fog: true,
@@ -1477,7 +1489,7 @@ function addCritter(
 
   const material = new THREE.SpriteMaterial({
     map: firstFrame.texture,
-    transparent: true,
+    transparent: false,
     alphaTest: 0.1,
     depthWrite: true,
     fog: true,
@@ -1679,10 +1691,18 @@ function buildBuiltInModelGroup(
     uvs: number[];
     shades: number[];
     vertexShaded: boolean;
+    planeNormals: number[];
+    planePoints: number[];
+    planeEnabled: number[];
+    planeSides: number[];
+    planeVisibility: boolean;
   }>();
+  const verticalOrigin = model.origin[2] - model.extents[1] / 2;
   for (const triangle of model.triangles) {
     const mapped = triangle.faceKind !== "palette";
-    const key = mapped ? `mapped:${triangle.textureNumber ?? -1}` : `palette:${triangle.colorIndex}`;
+    const key = mapped
+      ? `mapped:${triangle.textureNumber ?? -1}`
+      : `palette:${triangle.colorIndex}`;
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = {
@@ -1692,11 +1712,15 @@ function buildBuiltInModelGroup(
         uvs: [],
         shades: [],
         vertexShaded: false,
+        planeNormals: [],
+        planePoints: [],
+        planeEnabled: [],
+        planeSides: [],
+        planeVisibility: false,
       };
       buckets.set(key, bucket);
     }
     for (const vertex of triangle.vertices) {
-      const verticalOrigin = model.origin[2] - model.extents[1] / 2;
       const verticalPosition = vertex.variableCeiling && options.variableCeilingHeight !== undefined
         ? options.variableCeilingHeight
         : vertex.z - verticalOrigin;
@@ -1709,6 +1733,27 @@ function buildBuiltInModelGroup(
       const shade = vertex.shadeDark ?? 0;
       bucket.shades.push(shade);
       if (shade !== 0) bucket.vertexShaded = true;
+      const visibilityPlane = triangle.visibilityPlanes?.at(-1);
+      if (visibilityPlane) {
+        bucket.planeNormals.push(
+          visibilityPlane.normal[0],
+          visibilityPlane.normal[2],
+          -visibilityPlane.normal[1],
+        );
+        bucket.planePoints.push(
+          -visibilityPlane.offset[0] - model.origin[0],
+          -visibilityPlane.offset[2] - verticalOrigin,
+          visibilityPlane.offset[1] + model.origin[1],
+        );
+        bucket.planeEnabled.push(1);
+        bucket.planeSides.push(visibilityPlane.visibleSide);
+        bucket.planeVisibility = true;
+      } else {
+        bucket.planeNormals.push(0, 0, 0);
+        bucket.planePoints.push(0, 0, 0);
+        bucket.planeEnabled.push(0);
+        bucket.planeSides.push(1);
+      }
     }
   }
 
@@ -1719,6 +1764,12 @@ function buildBuiltInModelGroup(
     if (bucket.mapped) geometry.setAttribute("uv", new THREE.Float32BufferAttribute(bucket.uvs, 2));
     if (bucket.vertexShaded) {
       geometry.setAttribute("sourcePaletteShade", new THREE.Float32BufferAttribute(bucket.shades, 1));
+    }
+    if (bucket.planeVisibility) {
+      geometry.setAttribute("sourceModelPlaneNormal", new THREE.Float32BufferAttribute(bucket.planeNormals, 3));
+      geometry.setAttribute("sourceModelPlanePoint", new THREE.Float32BufferAttribute(bucket.planePoints, 3));
+      geometry.setAttribute("sourceModelPlaneEnabled", new THREE.Float32BufferAttribute(bucket.planeEnabled, 1));
+      geometry.setAttribute("sourceModelPlaneSide", new THREE.Float32BufferAttribute(bucket.planeSides, 1));
     }
     geometry.computeBoundingSphere();
     const texture = bucket.mapped
@@ -1732,9 +1783,15 @@ function buildBuiltInModelGroup(
         color: sourcePaletteColour(assets.palette, bucket.colorIndex),
         fog: true,
         side: THREE.DoubleSide,
-    });
+      });
     if (!texture) material.userData.sourcePaletteIndex = bucket.colorIndex;
     if (bucket.vertexShaded) material.userData.sourcePaletteVertexShade = true;
+    if (bucket.planeVisibility) {
+      material.userData[SOURCE_MODEL_VISIBILITY_KEY] = true;
+      material.onBeforeCompile = injectSourceModelVisibility;
+      material.customProgramCacheKey = () => "source-model-plane-visibility-v1";
+      material.needsUpdate = true;
+    }
     modelGroup.add(new THREE.Mesh(geometry, material));
   }
   return modelGroup;
@@ -1827,7 +1884,8 @@ function buildDoor(
   const tile = tileAt(level, object.tileX, object.tileY);
   if (!tile) return undefined;
 
-  const style = object.itemId & 7;
+  const moving = object.itemId === MOVING_DOOR_ID;
+  const style = moving ? object.owner & 7 : object.itemId & 7;
   const wallTexture = assets.wallTextures[tile.wallTexture];
   const doorTexture = style === SECRET_DOOR_STYLE
       ? wallTexture
@@ -1908,10 +1966,14 @@ function buildDoor(
   pivot.add(leaf);
   group.add(pivot);
 
-  const openInitially = object.itemId >= DOOR_FIRST + 8 ? 1 : 0;
+  const frameCount = portcullis ? 4 : 5;
+  const openInitially = moving
+    ? Math.max(0, Math.min(frameCount, object.flags)) / frameCount
+    : object.itemId >= DOOR_FIRST + 8 ? 1 : 0;
+  const targetInitially = moving ? (object.enchanted ? 0 : 1) : openInitially;
   const openingSign = object.doorDirection ? -1 : 1;
   if (portcullis) leaf.position.y = openInitially * PORTCULLIS_LIFT;
-  else pivot.rotation.y = closedAngle + openInitially * openingSign * Math.PI / 2;
+  else pivot.rotation.y = closedAngle + openInitially * openingSign * DOOR_OPEN_ANGLE;
 
   const leftEdge = along(frameCenter, closedAngle, -0.5);
   const leftOpening = along(frameCenter, closedAngle, -DOOR_WIDTH / 2);
@@ -1931,8 +1993,11 @@ function buildDoor(
     openingSign,
     floorHeight: baseHeight,
     portcullis,
+    style,
     openness: openInitially,
-    target: openInitially,
+    target: targetInitially,
+    frameCount,
+    frameElapsed: 0,
   };
 }
 
@@ -2093,7 +2158,7 @@ export class WorldObjects {
     if (!tile || tile.type === TileType.Solid || !texture || !frame || frameCount <= 0) return false;
     const material = new THREE.SpriteMaterial({
       map: texture,
-      transparent: true,
+      transparent: false,
       alphaTest: 0.1,
       depthWrite: true,
       fog: true,
@@ -2676,24 +2741,36 @@ export class WorldObjects {
   }
 
   update(deltaSeconds: number, camera?: THREE.Camera): void {
-    const amount = Math.min(deltaSeconds, 0.05) / DOOR_TRAVEL_SECONDS;
     for (const door of this.doors) {
       if (door.openness === door.target) continue;
-      const nextOpenness = door.target > door.openness
-        ? Math.min(door.target, door.openness + amount)
-        : Math.max(door.target, door.openness - amount);
-      if (door.target === 0 && this.doorTransitionBlocked(door, nextOpenness)) {
-        this.setDoorOpen(door.object, true);
-        continue;
-      }
-      door.openness = nextOpenness;
-      if (door.portcullis) {
-        door.leaf.position.y = door.openness * PORTCULLIS_LIFT;
-      } else {
-        door.pivot.rotation.y = door.closedAngle + door.openness * door.openingSign * Math.PI / 2;
-      }
-      if (door.target === 0 && door.openness === 0) {
-        this.callbacks?.playSoundAt?.(12, door.object);
+      door.frameElapsed += Math.max(0, deltaSeconds);
+      while (door.frameElapsed >= DOOR_FRAME_SECONDS && door.openness !== door.target) {
+        door.frameElapsed -= DOOR_FRAME_SECONDS;
+        const currentFrame = Math.round(door.openness * door.frameCount);
+        const nextFrame = door.target > door.openness ? currentFrame + 1 : currentFrame - 1;
+        const nextOpenness = Math.max(0, Math.min(door.frameCount, nextFrame)) / door.frameCount;
+        if (door.target === 0 && this.doorTransitionBlocked(door, nextOpenness)) {
+          this.setDoorOpen(door.object, true);
+          break;
+        }
+        door.openness = nextOpenness;
+        door.object.flags = Math.max(0, Math.min(7, nextFrame));
+        if (door.portcullis) {
+          door.leaf.position.y = door.openness * PORTCULLIS_LIFT;
+        } else {
+          door.pivot.rotation.y = door.closedAngle + door.openness * door.openingSign * DOOR_OPEN_ANGLE;
+        }
+        if (door.target === 0 && door.openness === 0) {
+          this.callbacks?.playSoundAt?.(12, door.object);
+        }
+        if (door.openness === door.target) {
+          if (!door.portcullis && door.target === 0) {
+            door.object.z = (door.object.z - 0x18) & 0x7f;
+          }
+          door.object.itemId = DOOR_FIRST + door.style + (door.target === 1 ? 8 : 0);
+          door.object.owner = 0;
+          door.object.enchanted = door.target === 1;
+        }
       }
     }
 
@@ -3927,7 +4004,7 @@ export class WorldObjects {
           start: door.hinge,
           end: along(
             door.hinge,
-            door.closedAngle + openness * door.openingSign * Math.PI / 2,
+            door.closedAngle + openness * door.openingSign * DOOR_OPEN_ANGLE,
             DOOR_WIDTH,
           ),
         };
@@ -3984,7 +4061,7 @@ export class WorldObjects {
         if (pointSegmentDistance(point, segment) < radius + 0.02) return door;
         continue;
       }
-      const angle = door.closedAngle + door.openness * door.openingSign * Math.PI / 2;
+      const angle = door.closedAngle + door.openness * door.openingSign * DOOR_OPEN_ANGLE;
       const segment = { start: door.hinge, end: along(door.hinge, angle, DOOR_WIDTH) };
       if (pointSegmentDistance(point, segment) < radius + 0.02) return door;
     }
@@ -4183,6 +4260,17 @@ export class WorldObjects {
     return door.target === 1 ? "opening" : "closing";
   }
 
+  private beginDoorTransition(door: DoorRuntime, open: boolean): void {
+    if (!door.portcullis && open && door.openness === 0) {
+      door.object.z = (door.object.z + 0x18) & 0x7f;
+    }
+    door.target = open ? 1 : 0;
+    door.frameElapsed = 0;
+    door.object.itemId = MOVING_DOOR_ID;
+    door.object.owner = door.style + (open ? 0 : 8);
+    door.object.enchanted = !open;
+  }
+
   setDoorOpen(object: LevelObject, open: boolean): boolean {
     const door = this.doorByObject.get(object);
     if (!door) return false;
@@ -4191,20 +4279,14 @@ export class WorldObjects {
     } else if ((door.target === 1) === open) {
       return false;
     }
-    door.target = open ? 1 : 0;
-    if (open) object.owner = 0;
-    const encodedOpen = object.itemId >= DOOR_FIRST + 8;
-    if (encodedOpen !== open) object.itemId += open ? 8 : -8;
+    this.beginDoorTransition(door, open);
     return true;
   }
 
   setDoorOpenFromTrap(object: LevelObject, open: boolean): boolean {
     const door = this.doorByObject.get(object);
     if (!door || (door.target === 1) === open) return false;
-    door.target = open ? 1 : 0;
-    if (open) object.owner = 0;
-    const encodedOpen = object.itemId >= DOOR_FIRST + 8;
-    if (encodedOpen !== open) object.itemId += open ? 8 : -8;
+    this.beginDoorTransition(door, open);
     return true;
   }
 
@@ -5210,7 +5292,7 @@ export class WorldObjects {
         };
         if (pointSegmentDistance(point, segment) < radius + 0.02) return false;
       } else {
-        const angle = door.closedAngle + door.openness * door.openingSign * Math.PI / 2;
+        const angle = door.closedAngle + door.openness * door.openingSign * DOOR_OPEN_ANGLE;
         const segment = { start: door.hinge, end: along(door.hinge, angle, DOOR_WIDTH) };
         if (pointSegmentDistance(point, segment) < radius + 0.02) return false;
       }
@@ -5305,7 +5387,7 @@ export class WorldObjects {
         };
         if (pointSegmentDistance(point, segment) < radius + 0.02) return segmentYaw(segment);
       } else {
-        const angle = door.closedAngle + door.openness * door.openingSign * Math.PI / 2;
+        const angle = door.closedAngle + door.openness * door.openingSign * DOOR_OPEN_ANGLE;
         const segment = { start: door.hinge, end: along(door.hinge, angle, DOOR_WIDTH) };
         if (pointSegmentDistance(point, segment) < radius + 0.02) return segmentYaw(segment);
       }

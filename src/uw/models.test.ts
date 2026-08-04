@@ -43,13 +43,37 @@ describe("original UW.EXE built-in models", () => {
       extents: [0.5, 0.8125, 0.015625],
       origin: [0.0625, 0.015625, 0.40625],
     });
-    expect(models[0x0c]!.triangles).toHaveLength(56);
+    expect(models[0x0c]!.triangles).toHaveLength(28);
     expect(models[0x0c]!.triangles.every((triangle) => (
       triangle.faceKind === "palette" && triangle.colorIndex === 0x68
     ))).toBe(true);
     expect(models[0x0c]!.triangles.some((triangle) => (
       triangle.vertices.some((vertex) => vertex.variableCeiling)
     ))).toBe(true);
+    for (const model of models) {
+      const guarded = model.triangles.filter((triangle) => triangle.visibilityPlanes?.length);
+      const unguardedModel = model.index === 0x0c || model.index === 0x0d || model.index === 0x17;
+      expect(guarded).toHaveLength(unguardedModel ? 0 : model.triangles.length);
+      expect(Math.max(
+        0,
+        ...model.triangles.map((triangle) => triangle.visibilityPlanes?.length ?? 0),
+      )).toBeLessThanOrEqual(1);
+    }
+    const coincidentTriangleCount = (modelIndex: number): number => {
+      const groups = new Map<string, number>();
+      for (const triangle of models[modelIndex]!.triangles) {
+        const key = triangle.vertices
+          .map((vertex) => `${vertex.x},${vertex.y},${vertex.z}`)
+          .sort()
+          .join("|");
+        groups.set(key, (groups.get(key) ?? 0) + 1);
+      }
+      return [...groups.values()].reduce((count, size) => count + Math.max(0, size - 1), 0);
+    };
+    expect(coincidentTriangleCount(0x08)).toBe(4);
+    expect(coincidentTriangleCount(0x0c)).toBe(0);
+    expect(coincidentTriangleCount(0x19)).toBe(2);
+    expect(coincidentTriangleCount(0x1a)).toBe(2);
     expect(new Set(models[0x0c]!.triangles.flatMap((triangle) => (
       triangle.vertices.map((vertex) => vertex.shadeDark)
     )))).toEqual(new Set([0, 7]));

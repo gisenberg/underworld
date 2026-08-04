@@ -108,11 +108,32 @@ describe("category-specific world objects", () => {
     expect(materials).toHaveLength(2);
     expect(materials.filter((material) => material.map === null)).toHaveLength(1);
     expect(materials.filter((material) => material.map === modelTextures[28 + (gravestone.flags % 2)])).toHaveLength(1);
+    for (const child of root.children as THREE.Mesh[]) {
+      const material = Array.isArray(child.material) ? child.material[0]! : child.material;
+      expect(material.userData.sourceModelPlaneVisibility).toBe(true);
+      expect(child.geometry.getAttribute("sourceModelPlaneEnabled")?.count).toBe(
+        child.geometry.getAttribute("position")?.count,
+      );
+    }
   });
 
   it("uses the executable's per-object shade for every object render category", () => {
     for (const itemId of [0x40, 0x140, 0x150, 0x160, 0x161, 0x164, 0x165, 0x166, 0x16d, 0x16e, 0x16f, 0x170, 0x17f]) {
       expect(sourceObjectUsesTileShade(itemId)).toBe(false);
+    }
+  });
+
+  it("keeps binary source sprites in the same opaque cutout queue as lighting passes", () => {
+    const world = new WorldObjects(parseLevel(archive, 0), assets);
+    const materials: THREE.SpriteMaterial[] = [];
+    world.group.traverse((node) => {
+      if (node instanceof THREE.Sprite) materials.push(node.material);
+    });
+    expect(materials.length).toBeGreaterThan(0);
+    for (const material of materials) {
+      expect(material.transparent).toBe(false);
+      expect(material.alphaTest).toBe(0.1);
+      expect(material.depthWrite).toBe(true);
     }
   });
 
@@ -173,6 +194,8 @@ describe("category-specific world objects", () => {
       const indices: number[] = [];
       const shades = new Set<number>();
       let triangleCount = 0;
+      let singleSidedTriangleCount = 0;
+      let planeVisibilityTriangleCount = 0;
       for (const root of world.group.children.filter((child) => child.userData.object === portcullis)) {
         root.traverse((node) => {
           if (!(node instanceof THREE.Mesh)) return;
@@ -181,7 +204,15 @@ describe("category-specific world objects", () => {
             if (Number.isInteger(material.userData.sourcePaletteIndex)) {
               indices.push(material.userData.sourcePaletteIndex as number);
               if (material.userData.sourcePaletteIndex === 0x68) {
-                triangleCount += (node.geometry.getAttribute("position")?.count ?? 0) / 3;
+                const nodeTriangleCount = (node.geometry.getAttribute("position")?.count ?? 0) / 3;
+                triangleCount += nodeTriangleCount;
+                if (material.side === THREE.FrontSide) singleSidedTriangleCount += nodeTriangleCount;
+                const planeEnabled = node.geometry.getAttribute("sourceModelPlaneEnabled");
+                if (material.userData.sourceModelPlaneVisibility === true && planeEnabled) {
+                  for (let index = 0; index < planeEnabled.count; index += 3) {
+                    if (planeEnabled.getX(index) === 1) planeVisibilityTriangleCount += 1;
+                  }
+                }
                 const shadeAttribute = node.geometry.getAttribute("sourcePaletteShade");
                 for (let index = 0; index < (shadeAttribute?.count ?? 0); index += 1) {
                   shades.add(shadeAttribute!.getX(index));
@@ -192,11 +223,147 @@ describe("category-specific world objects", () => {
         });
       }
       expect(indices).toContain(0x68);
-      expect(triangleCount).toBe(56);
+      expect(triangleCount).toBe(28);
+      expect(singleSidedTriangleCount).toBe(0);
+      expect(planeVisibilityTriangleCount).toBe(0);
       expect(shades).toEqual(new Set([0, 7]));
       tested = true;
     }
     expect(tested).toBe(true);
+  });
+
+  it("raises an authored open portcullis by four source 0x30 fixed-point steps", () => {
+    const level = parseLevel(archive, 4);
+    const portcullis = level.objects.find((object) => object.itemId === 0x14e)!;
+    expect(portcullis.flags).toBe(4);
+    const world = new WorldObjects(level, {
+      ...assets,
+      builtInModels: parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE"))),
+    });
+    let leaf: THREE.Object3D | undefined;
+    world.group.traverse((node) => {
+      const door = node.userData.door as { object?: LevelObject; leaf?: THREE.Object3D } | undefined;
+      if (door?.object === portcullis) leaf = door.leaf;
+    });
+    expect(leaf?.position.y).toBe(0.75);
+  });
+
+  it("swings an authored open hinged door through five source 0x1000 angle steps", () => {
+    const level = parseLevel(archive, 6);
+    const openDoor = level.objects.find((object) => object.itemId === 0x148)!;
+    expect(openDoor.flags).toBe(5);
+    const world = new WorldObjects(level, {
+      ...assets,
+      builtInModels: parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE"))),
+    });
+    let runtime: {
+      object?: LevelObject;
+      pivot?: THREE.Object3D;
+      closedAngle?: number;
+      openingSign?: number;
+    } | undefined;
+    world.group.traverse((node) => {
+      const candidate = node.userData.door as typeof runtime;
+      if (candidate?.object === openDoor) runtime = candidate;
+    });
+    expect(runtime?.pivot?.rotation.y).toBeCloseTo(
+      runtime!.closedAngle! + runtime!.openingSign! * 5 * Math.PI / 8,
+    );
+  });
+
+  it("advances moving doors only on the source PIT-shifted animation cadence", () => {
+    const level = parseLevel(archive, 0);
+    const door = level.objects.find((object) => (
+      object.itemId >= 0x140 && object.itemId < 0x148 && (object.itemId & 7) !== 6
+    ))!;
+    const world = new WorldObjects(level, assets);
+    let runtime: {
+      object?: LevelObject;
+      pivot?: THREE.Object3D;
+      closedAngle?: number;
+      openingSign?: number;
+      openness?: number;
+    } | undefined;
+    world.group.traverse((node) => {
+      const candidate = node.userData.door as typeof runtime;
+      if (candidate?.object === door) runtime = candidate;
+    });
+    expect(world.setDoorOpen(door, true)).toBe(true);
+    const frameSeconds = 64 / 255.9927;
+    world.update(frameSeconds - 0.001);
+    expect(runtime?.openness).toBe(0);
+    expect(door.flags).toBe(0);
+    world.update(0.002);
+    expect(runtime?.openness).toBe(0.2);
+    expect(door.flags).toBe(1);
+    expect(runtime?.pivot?.rotation.y).toBeCloseTo(
+      runtime!.closedAngle! + runtime!.openingSign! * Math.PI / 8,
+    );
+    world.update(frameSeconds * 4);
+    expect(runtime?.openness).toBe(1);
+    expect(door.flags).toBe(5);
+    expect(world.doorMotionState(door)).toBe("settled");
+  });
+
+  it("resumes an imported native moving-door record and restores its static open record", () => {
+    const level = parseLevel(archive, 0);
+    const door = level.objects.find((object) => (
+      object.itemId >= 0x140 && object.itemId < 0x148 && (object.itemId & 7) !== 6
+    ))!;
+    const style = door.itemId & 7;
+    door.itemId = 0x1cf;
+    door.owner = style;
+    door.flags = 2;
+    door.enchanted = false;
+    door.z = (door.z + 0x18) & 0x7f;
+    const movingZ = door.z;
+    const world = new WorldObjects(level, assets);
+    let runtime: {
+      object?: LevelObject;
+      pivot?: THREE.Object3D;
+      closedAngle?: number;
+      openingSign?: number;
+      openness?: number;
+    } | undefined;
+    world.group.traverse((node) => {
+      const candidate = node.userData.door as typeof runtime;
+      if (candidate?.object === door) runtime = candidate;
+    });
+    expect(runtime?.openness).toBe(2 / 5);
+    expect(runtime?.pivot?.rotation.y).toBeCloseTo(
+      runtime!.closedAngle! + runtime!.openingSign! * 2 * Math.PI / 8,
+    );
+    world.update(3 * 64 / 255.9927);
+    expect(world.doorMotionState(door)).toBe("settled");
+    expect(door.itemId).toBe(0x148 + style);
+    expect(door.owner).toBe(0);
+    expect(door.flags).toBe(5);
+    expect(door.enchanted).toBe(true);
+    expect(door.z).toBe(movingZ);
+  });
+
+  it("keeps an imported closing door elevated until it restores the static closed record", () => {
+    const level = parseLevel(archive, 0);
+    const door = level.objects.find((object) => (
+      object.itemId >= 0x140 && object.itemId < 0x148 && (object.itemId & 7) !== 6
+    ))!;
+    const style = door.itemId & 7;
+    const closedZ = door.z;
+    door.itemId = 0x1cf;
+    door.owner = style + 8;
+    door.flags = 3;
+    door.enchanted = true;
+    door.z = (closedZ + 0x18) & 0x7f;
+    const world = new WorldObjects(level, assets);
+    expect(world.doorMotionState(door)).toBe("closing");
+    expect(door.z).toBe((closedZ + 0x18) & 0x7f);
+    world.update(3 * 64 / 255.9927);
+    expect(world.doorMotionState(door)).toBe("settled");
+    expect(door.itemId).toBe(0x140 + style);
+    expect(door.owner).toBe(0);
+    expect(door.flags).toBe(0);
+    expect(door.enchanted).toBe(false);
+    expect(door.z).toBe(closedZ);
   });
 
   it("renders normal and secret doors from the executable's solid leaf models", () => {
@@ -942,6 +1109,8 @@ describe("category-specific world objects", () => {
     expect(world.canOccupy(22.3, 5.5, floorHeight, 0.2)).toBe(false);
 
     const door = level.objectTable[1012]!;
+    const doorStyle = door.itemId & 7;
+    const closedDoorZ = door.z;
     door.owner = 63;
     const camera = new THREE.PerspectiveCamera(90, 172 / 112, 0.015, 9);
     camera.position.set(21.25, floorHeight + 20 / 32, -5.5);
@@ -949,26 +1118,37 @@ describe("category-specific world objects", () => {
     camera.rotation.set(0, -Math.PI / 2, 0);
     expect(world.interact(camera)).toBe(door);
     expect(world.doorMotionState(door)).toBe("opening");
-    expect(door.owner).toBe(0);
+    expect(door.itemId).toBe(0x1cf);
+    expect(door.owner).toBe(doorStyle);
+    expect(door.enchanted).toBe(false);
+    expect(door.z).toBe((closedDoorZ + 0x18) & 0x7f);
     expect(world.useObject(door)).toBe(true);
     expect(world.doorMotionState(door)).toBe("opening");
     for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
     expect(world.doorMotionState(door)).toBe("settled");
+    expect(door.itemId).toBe(0x148 + doorStyle);
+    expect(door.owner).toBe(0);
+    expect(door.enchanted).toBe(true);
     expect(world.canOccupy(22.5, 5.5, floorHeight, 0.2)).toBe(true);
 
     expect(world.useObject(door)).toBe(true);
+    const openDoorZ = door.z;
+    expect(openDoorZ).toBe((closedDoorZ + 0x18) & 0x7f);
     for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
     expect(world.doorMotionState(door)).toBe("settled");
     expect(world.isDoorOpen(door)).toBe(false);
+    expect(door.z).toBe(closedDoorZ);
     expect(sounds).toEqual([12]);
     expect(world.useObject(door)).toBe(true);
     for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
 
     expect(world.useObject(door)).toBe(true);
     expect(world.doorMotionState(door)).toBe("closing");
-    for (let frame = 0; frame < 5; frame += 1) world.update(0.05);
+    expect(door.z).toBe(openDoorZ);
+    for (let frame = 0; frame < 6; frame += 1) world.update(0.05);
     expect(world.useObject(door)).toBe(true);
     expect(world.doorMotionState(door)).toBe("opening");
+    expect(door.z).toBe(openDoorZ);
     for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
 
     playerPosition = { worldX: 22.25, mapY: 5.55, height: floorHeight };
@@ -1107,10 +1287,13 @@ describe("category-specific world objects", () => {
     const qualityClass = assets.objectProperties![door.itemId]!.qualityClass;
     const result = world.attackObject(door, door.quality << qualityClass);
     expect(result).toEqual({ hit: true, killed: true, remainingVitality: 0 });
-    expect(door.itemId).toBeGreaterThanOrEqual(0x148);
+    expect(door.itemId).toBe(0x1cf);
     expect(world.isDoorOpen(door)).toBe(true);
     expect(level.objectTable[closedDoorLock.listIndex]).toBeUndefined();
     expect(door.specialLink).toBe(0);
+
+    world.update(5 * 64 / 255.9927);
+    expect(door.itemId).toBeGreaterThanOrEqual(0x148);
 
     const openItemId = door.itemId;
     const openQualityClass = assets.objectProperties![openItemId]!.qualityClass;

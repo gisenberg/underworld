@@ -706,6 +706,18 @@ export function sourceAnimatedFountainTarget(
   return target?.itemId === 0x12e ? target : undefined;
 }
 
+export function sourceExplodingBookAtPlayerTile(
+  objects: readonly LevelObject[],
+  worldX: number,
+  mapY: number,
+): LevelObject | undefined {
+  const tileX = Math.floor(worldX);
+  const tileY = Math.floor(mapY);
+  return objects.find((object) => (
+    object.itemId === 0x114 && object.tileX === tileX && object.tileY === tileY
+  ));
+}
+
 export type SourceUsePostProcessing = "generic" | "food-handler" | "none";
 
 export function sourceUsePostProcessing(itemId: number): SourceUsePostProcessing {
@@ -3806,12 +3818,25 @@ export class InteractionController {
     this.activation.notify("open", target);
   }
 
+  triggerExplodingBook(): boolean {
+    const position = this.callbacks.playerMapPosition?.();
+    if (!position) return false;
+    const object = sourceExplodingBookAtPlayerTile(
+      this.assets.level.objects,
+      position.worldX,
+      position.mapY,
+    );
+    if (!object) return false;
+    this.useExplodingBook(object);
+    return true;
+  }
+
   private useExplodingBook(object: LevelObject): void {
     this.show("The book explodes in your face!");
     this.callbacks.cursePlayer?.(3);
     this.callbacks.flashViewport?.(0xa8, 0.1);
     this.conversationStorage.questFlags[8] = 1;
-    this.inventory.consume(object);
+    if (!this.inventory.consume(object)) this.world.deleteObject(object);
     this.render();
   }
 
