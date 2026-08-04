@@ -26,7 +26,15 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Restore extracted game assets
+        id: assets
+        uses: actions/cache@v4
+        with:
+          path: original
+          key: uw-assets-ff9951d82857f8897071f8f3311403e04c11fb6c
+
       - name: Install asset extraction tools
+        if: steps.assets.outputs.cache-hit != 'true'
         run: sudo apt-get update && sudo apt-get install --yes p7zip-full
 
       - name: Install dependencies
