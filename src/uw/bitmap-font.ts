@@ -5,7 +5,7 @@ export interface BitmapGlyph {
 
 export interface BitmapFont {
   height: number;
-  baseline: number;
+  maximumWidth: number;
   glyphs: BitmapGlyph[];
 }
 
@@ -14,34 +14,50 @@ function uint16(bytes: Uint8Array, offset: number): number {
   return bytes[offset]! | (bytes[offset + 1]! << 8);
 }
 
+// A source .SYS font begins with six 16-bit fields, and each glyph record
+// stores its bitmap first with the advance width in the byte that follows.
+// Reading an 11-byte header with the width first shifts every bitmap one byte
+// early and takes each glyph's width from its neighbour's last bitmap row,
+// which narrows and clips letters such as lowercase "a".
+const FONT_HEADER_BYTES = 12;
+
 export function parseBitmapFont(bytes: Uint8Array): BitmapFont {
-  if (bytes.byteLength < 12 || uint16(bytes, 0) !== 1) throw new Error("Unsupported bitmap font format");
+  if (bytes.byteLength < FONT_HEADER_BYTES || uint16(bytes, 0) !== 1) {
+    throw new Error("Unsupported bitmap font format");
+  }
   const bitmapBytesPerGlyph = uint16(bytes, 2);
   const spaceWidth = uint16(bytes, 4);
-  const maximumWidth = uint16(bytes, 6);
+  const height = uint16(bytes, 6);
   const bytesPerRow = uint16(bytes, 8);
-  const baseline = bytes[10]!;
-  if (bitmapBytesPerGlyph === 0 || bytesPerRow === 0 || bitmapBytesPerGlyph % bytesPerRow !== 0) {
+  const maximumWidth = uint16(bytes, 10);
+  if (
+    bitmapBytesPerGlyph === 0 ||
+    bytesPerRow === 0 ||
+    height === 0 ||
+    bitmapBytesPerGlyph !== bytesPerRow * height
+  ) {
     throw new Error("Bitmap font has an invalid glyph layout");
   }
   const recordSize = bitmapBytesPerGlyph + 1;
-  const glyphCount = Math.floor((bytes.byteLength - 11) / recordSize);
-  const height = bitmapBytesPerGlyph / bytesPerRow;
+  const glyphCount = Math.floor((bytes.byteLength - FONT_HEADER_BYTES) / recordSize);
   const glyphs = Array.from({ length: glyphCount }, (_, character): BitmapGlyph => {
-    const offset = 11 + character * recordSize;
+    const offset = FONT_HEADER_BYTES + character * recordSize;
+    // The header's maximum width is the font's nominal size, not a limit: in
+    // FONT5X6P the "m" glyph is genuinely six pixels wide. Only the row stride
+    // bounds a glyph, so clamp to that and nothing narrower.
     const width = character === 32
       ? spaceWidth
-      : Math.min(bytes[offset]!, maximumWidth);
+      : Math.min(bytes[offset + bitmapBytesPerGlyph]!, bytesPerRow * 8);
     const pixels = new Uint8Array(width * height);
     for (let y = 0; y < height; y += 1) {
       for (let x = 0; x < width; x += 1) {
-        const source = bytes[offset + 1 + y * bytesPerRow + (x >> 3)]!;
+        const source = bytes[offset + y * bytesPerRow + (x >> 3)]!;
         pixels[y * width + x] = (source >> (7 - (x & 7))) & 1;
       }
     }
     return { width, pixels };
   });
-  return { height, baseline, glyphs };
+  return { height, maximumWidth, glyphs };
 }
 
 function wrapLine(text: string, maximumCharacters: number): string[] {
@@ -97,7 +113,9 @@ export function drawBitmapText(
         }
       }
     }
-    cursorX += glyph.width + 1;
+    // The stored width is the advance, and the glyph bitmap already carries its
+    // own trailing gap column. Adding a further pixel spaces the text out.
+    cursorX += glyph.width;
   }
 }
 
@@ -106,14 +124,14 @@ export function bitmapTextWidth(font: BitmapFont, text: string): number {
   let maximum = 0;
   for (const character of text) {
     if (character === "\n") {
-      maximum = Math.max(maximum, Math.max(0, width - 1));
+      maximum = Math.max(maximum, width);
       width = 0;
       continue;
     }
     const glyph = font.glyphs[character.charCodeAt(0)] ?? font.glyphs[63];
-    if (glyph) width += glyph.width + 1;
+    if (glyph) width += glyph.width;
   }
-  return Math.max(maximum, Math.max(0, width - 1));
+  return Math.max(maximum, width);
 }
 
 const SOURCE_MESSAGE_EVENT = "underworld-source-message";
