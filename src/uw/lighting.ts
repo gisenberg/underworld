@@ -142,6 +142,20 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       float deltaFixed = sourceRasterTrunc((second - first) * units * 65536.0);
       return sourceRasterTrunc(deltaFixed / divisor) / (units * 65536.0);
     }
+    vec2 sourceRasterFixedStepUv(vec2 first, vec2 second, float divisor, vec2 units) {
+      return vec2(
+        sourceRasterFixedStep(first.x, second.x, divisor, units.x),
+        sourceRasterFixedStep(first.y, second.y, divisor, units.y)
+      );
+    }
+    // Commands 0x34 and 0x36 give each polygon corner a texture coordinate of
+    // either zero or the texture size minus one fixed-point unit. U is 8.8
+    // fixed point, so its unit is 1/256 of a texel. V is pre-scaled by the
+    // texture width so the span loop can mask it straight into a row offset,
+    // so its unit is 1/size of a texel.
+    vec2 sourceTerrainFixedPointUnits(float size) {
+      return vec2(size * 256.0 - 1.0, size * size - 1.0);
+    }
     ${SOURCE_TERRAIN_SHADE_GLSL}
     vec4 sourceWallViewVertex(float worldX, float mapY, float height) {
       vec3 viewPosition = (sourceTerrainView * vec4(worldX, height, -mapY, 1.0)).xyz;
@@ -177,7 +191,7 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       vec2 inputUvs[8],
       int inputCount,
       float plane,
-      float textureUnits,
+      vec2 textureUnits,
       out vec4 outputVertices[8],
       out vec2 outputUvs[8],
       out int outputCount
@@ -205,8 +219,8 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
             sourceWallClipValue(previous.w, current.w, amount, 1.0)
           );
           vec2 intersectionUv = vec2(
-            sourceWallClipValue(previousUv.x, currentUv.x, amount, textureUnits),
-            sourceWallClipValue(previousUv.y, currentUv.y, amount, textureUnits)
+            sourceWallClipValue(previousUv.x, currentUv.x, amount, textureUnits.x),
+            sourceWallClipValue(previousUv.y, currentUv.y, amount, textureUnits.y)
           );
           outputVertices[outputCount] = intersection;
           outputUvs[outputCount] = intersectionUv;
@@ -231,7 +245,7 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       float firstShade,
       float secondShade,
       float scanY,
-      float textureUnits,
+      vec2 textureUnits,
       inout vec4 left,
       inout vec4 right
     ) {
@@ -244,10 +258,11 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       if (scanY < min(firstRow, secondRow) || scanY > max(firstRow, secondRow)) return;
       float rowCount = secondRow - firstRow;
       float rowOffset = scanY - firstRow;
+      vec2 uvStep = sourceRasterFixedStepUv(firstUv, secondUv, rowCount, textureUnits);
       vec4 intersection = vec4(
         firstPoint.x + sourceRasterFixedStep(firstPoint.x, secondPoint.x, rowCount, 1.0) * rowOffset,
-        firstUv.x + sourceRasterFixedStep(firstUv.x, secondUv.x, rowCount, textureUnits) * rowOffset,
-        firstUv.y + sourceRasterFixedStep(firstUv.y, secondUv.y, rowCount, textureUnits) * rowOffset,
+        firstUv.x + uvStep.x * rowOffset,
+        firstUv.y + uvStep.y * rowOffset,
         firstShade + sourceRasterFixedStep(firstShade, secondShade, rowCount, 1.0) * rowOffset
       );
       if (intersection.x < left.x) left = intersection;
@@ -314,7 +329,7 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
         countA = 3;
       }
       int countB = 0;
-      float textureUnits = sourceRasterFace < 0.5 ? 31.0 : 63.0;
+      vec2 textureUnits = sourceTerrainFixedPointUnits(sourceRasterFace < 0.5 ? 32.0 : 64.0);
       sourceWallClipPlane(verticesA, uvsA, countA, 0.0, textureUnits, verticesB, uvsB, countB);
       sourceWallClipPlane(verticesB, uvsB, countB, 1.0, textureUnits, verticesA, uvsA, countA);
       sourceWallClipPlane(verticesA, uvsA, countA, 2.0, textureUnits, verticesB, uvsB, countB);
@@ -355,12 +370,13 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       float spanOffset = clamp(sourcePixel.x - leftPixel, 0.0, span);
       sourceTerrainWallShade = left.w +
         sourceRasterFixedStep(left.w, right.w, span, 1.0) * spanOffset;
-      return vec2(
-        left.y + sourceRasterFixedStep(left.y, right.y, span, textureUnits) * spanOffset,
-        left.z + sourceRasterFixedStep(left.z, right.z, span, textureUnits) * spanOffset
-      );
+      vec2 spanStep = sourceRasterFixedStepUv(left.yz, right.yz, span, textureUnits);
+      return left.yz + spanStep * spanOffset;
     }
-    vec2 sourceTerrainMapUv(vec2 perspectiveUv) {
+    float sourceTerrainFullTextureSize() {
+      return sourceRasterFace < 0.5 ? 32.0 : 64.0;
+    }
+    vec2 sourceTerrainUnitUv(vec2 perspectiveUv) {
       float rasterRow = sourceRasterTile.y + floor(sourceRasterFace + 0.5) * 64.0;
       float perspective = texture2D(sourceTerrainRasterModes, vec2(
         (sourceRasterTile.x + 0.5) / 64.0,
@@ -370,19 +386,22 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       if (sourceRasterPolygonValid > 0.5 && sourceRasterFace > 0.5 && perspective < 0.5) {
         mappedUv = sourceWallRasterUv(mappedUv);
       }
-      // The software rasterizer treats archive row zero as texture coordinate zero.
-      // Three.js uploads these palette textures with flipY enabled, so invert V here
-      // to preserve the source row direction in the palette-index pass.
-      mappedUv.y = 1.0 - mappedUv.y;
-      // F32.TR terrain uses 31 coordinate units over 32 texels, while wall
-      // commands use 63 units over 64 texels. Both paths sample texel centres.
-      float textureSize = sourceRasterFace < 0.5 ? 32.0 : 64.0;
-      return (mappedUv * (textureSize - 1.0) + 0.5) / textureSize;
+      return mappedUv;
     }
-    vec2 sourceTerrainReducedUv(vec2 fullUv) {
-      float fullSize = sourceRasterFace < 0.5 ? 32.0 : 64.0;
-      vec2 unitUv = (fullUv * fullSize - 0.5) / (fullSize - 1.0);
-      return (unitUv * 15.0 + 0.5) / 16.0;
+    // The polygon corner coordinates run from zero to one fixed-point unit
+    // below the texture size, and seg003_1DA addresses a texel by taking the
+    // high byte of U and masking V into a row offset. Truncating that ramp
+    // gives every texel an equal share of the polygon, unlike a zero to
+    // size-minus-one ramp sampled at texel centres, which lands a texel late
+    // across the middle of the surface.
+    vec2 sourceTerrainSampleUv(vec2 unitUv, float size) {
+      vec2 clamped = clamp(unitUv, 0.0, 1.0);
+      vec2 range = sourceTerrainFixedPointUnits(size) / vec2(256.0, size);
+      vec2 texel = min(floor(clamped * range), size - 1.0);
+      // The software rasterizer treats archive row zero as texture coordinate
+      // zero. Three.js uploads these palette textures with flipY enabled, so
+      // address the mirrored row to preserve the source row direction.
+      return vec2(texel.x + 0.5, size - 1.0 - texel.y + 0.5) / size;
     }
     float sourceTerrainTileShadeLevel() {
       return floor(texture2D(
@@ -393,9 +412,54 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
   ` + shader.fragmentShader;
 }
 
-export function sourceTerrainTexelCentredUv(value: number, size = 64): number {
+/**
+ * Number of source fixed-point units spanning a full texture axis. Command
+ * 0x34 and 0x36 corners carry either zero or this value, one unit below the
+ * texture size: U is 8.8 fixed point with a 1/256 texel unit, and V is
+ * pre-scaled by the texture width so the span loop can mask it directly into a
+ * row offset, giving it a 1/size texel unit.
+ */
+export function sourceTerrainFixedPointUnits(size = 64): { u: number; v: number } {
   const dimension = Math.max(1, Math.trunc(size));
-  return (value * (dimension - 1) + 0.5) / dimension;
+  return { u: dimension * 256 - 1, v: dimension * dimension - 1 };
+}
+
+/**
+ * Texel addressed by a unit polygon coordinate. `seg003_1DA` takes the high
+ * byte of the 8.8 U accumulator and masks the width-scaled V accumulator, so
+ * the addressed texel is the truncation of a ramp that stops one fixed-point
+ * unit short of the texture size. Every texel therefore covers an equal share
+ * of the polygon.
+ */
+export function sourceTerrainTexelAddress(
+  value: number,
+  size = 64,
+  axis: "u" | "v" = "u",
+): number {
+  const dimension = Math.max(1, Math.trunc(size));
+  const clamped = Math.min(1, Math.max(0, value));
+  const units = sourceTerrainFixedPointUnits(dimension);
+  const range = axis === "u" ? units.u / 256 : units.v / dimension;
+  return Math.min(dimension - 1, Math.trunc(clamped * range));
+}
+
+/**
+ * Normalized coordinate that a nearest sampler resolves to the source texel.
+ * The palette-index textures are uploaded with flipY enabled, so the row is
+ * mirrored to preserve the source archive row direction.
+ */
+export function sourceTerrainSampleUv(
+  u: number,
+  v: number,
+  size = 64,
+): { u: number; v: number } {
+  const dimension = Math.max(1, Math.trunc(size));
+  const column = sourceTerrainTexelAddress(u, dimension, "u");
+  const row = sourceTerrainTexelAddress(v, dimension, "v");
+  return {
+    u: (column + 0.5) / dimension,
+    v: (dimension - 1 - row + 0.5) / dimension,
+  };
 }
 
 export function sourceRasterFixedStep(
@@ -438,7 +502,9 @@ function sourceClipFixedValue(
 
 export function sourceClipTerrainPolygon(
   vertices: readonly SourceTerrainClipVertex[],
+  size = 64,
 ): SourceTerrainClipVertex[] {
+  const units = sourceTerrainFixedPointUnits(size);
   let input = vertices.map((vertex) => ({ ...vertex }));
   for (let plane = 0; plane < 4 && input.length > 0; plane += 1) {
     const output: SourceTerrainClipVertex[] = [];
@@ -456,8 +522,8 @@ export function sourceClipTerrainPolygon(
           x: sourceClipFixedValue(previous.x, current.x, amount, 1),
           y: sourceClipFixedValue(previous.y, current.y, amount, 1),
           z: sourceClipFixedValue(previous.z, current.z, amount, 1),
-          u: sourceClipFixedValue(previous.u, current.u, amount, 63),
-          v: sourceClipFixedValue(previous.v, current.v, amount, 63),
+          u: sourceClipFixedValue(previous.u, current.u, amount, units.u),
+          v: sourceClipFixedValue(previous.v, current.v, amount, units.v),
           shade: sourceClipFixedValue(previous.shade, current.shade, amount, 1),
         });
       }
@@ -767,6 +833,44 @@ function createColourIndexLookup(palette: Uint8Array): THREE.DataTexture {
     }
   }
   return dataTexture(pixels, width, pixels.length / width, THREE.RedFormat);
+}
+
+/**
+ * The material properties that change which program Three.js compiles, plus
+ * whether a palette-index map is bound. Any change here has to bump the
+ * material version or the material keeps drawing with a stale program.
+ */
+export function sourceIndexProgramInputs(
+  material: THREE.Material & { map?: THREE.Texture | null; alphaMap?: THREE.Texture | null },
+  indexMap: THREE.Texture | null,
+): string {
+  return [
+    material.map ? "map" : "no-map",
+    material.alphaMap ? "alpha-map" : "no-alpha-map",
+    material.alphaTest > 0 ? "alpha-test" : "no-alpha-test",
+    indexMap ? "index-map" : "no-index-map",
+  ].join(":");
+}
+
+/**
+ * Raw per-pixel renderer state for one drawn frame, read back at the source
+ * viewport resolution with row zero at the bottom.
+ */
+export interface SourceFrameBuffers {
+  width: number;
+  height: number;
+  /**
+   * Palette-index pass. Red is the source palette index, green is the shade
+   * level, blue is the validity flag, and alpha is the flat-fill
+   * representative index.
+   */
+  indices: Uint8Array;
+  /**
+   * Geometry ownership pass. Red and green are the source tile coordinates
+   * scaled by 64, blue encodes the source face identifier as
+   * `193 + face + ceiling * 6`, and alpha is the line-of-sight tile shade.
+   */
+  tiles: Uint8Array;
 }
 
 export class PaletteLightingRenderer {
@@ -1537,12 +1641,14 @@ export class PaletteLightingRenderer {
     maskTransfer: { value: boolean };
   } {
     const sourceWithMap = source as THREE.Material & { map?: THREE.Texture | null };
-    const mapped = sourceWithMap.map !== undefined && sourceWithMap.map !== null;
     const vertexShaded = source.userData.sourcePaletteVertexShade === true;
     const modelPlaneVisibility = source.userData[SOURCE_MODEL_VISIBILITY_KEY] === true;
-    const indexMap = { value: mapped ? sourcePaletteIndexTexture(sourceWithMap.map!) ?? null : null };
+    const initiallyMapped = sourceWithMap.map !== undefined && sourceWithMap.map !== null;
+    const indexMap = {
+      value: initiallyMapped ? sourcePaletteIndexTexture(sourceWithMap.map!) ?? null : null,
+    };
     const reducedIndexMap = {
-      value: mapped
+      value: initiallyMapped
         ? sourceReducedPaletteIndexTexture(sourceWithMap.map!) ?? indexMap.value
         : null,
     };
@@ -1553,12 +1659,21 @@ export class PaletteLightingRenderer {
         : 0,
     };
     const valid = {
-      value: mapped
+      value: initiallyMapped
         ? (indexMap.value ? 1 : 0)
         : (Number.isInteger(source.userData.sourcePaletteIndex) ? 1 : 0),
     };
     const maskTransfer = { value: false };
     const material = source.clone();
+    const mappedMaterial = material as THREE.Material & { map?: THREE.Texture | null };
+    // `sourceIndexMaterials` re-points both the material's map and the index
+    // binding every frame as object textures animate, so whether this material
+    // samples a palette-index map is not fixed at construction. Deciding it
+    // once left the material drawing through a program compiled for the other
+    // path, which strict drivers reject with GL_INVALID_OPERATION when
+    // validating. The mapped path also reads `vMapUv`, which Three.js only
+    // declares when the material itself carries a map, so both must hold.
+    const isMapped = (): boolean => indexMap.value !== null && mappedMaterial.map != null;
     material.name = `${source.name || source.type} source-palette-index`;
     material.blending = THREE.NoBlending;
     material.transparent = false;
@@ -1567,6 +1682,7 @@ export class PaletteLightingRenderer {
     const fogMaterial = material as THREE.Material & { fog?: boolean };
     if ("fog" in fogMaterial) fogMaterial.fog = false;
     material.onBeforeCompile = (shader) => {
+      const mapped = isMapped();
       shader.uniforms.sourcePaletteIndexMap = indexMap;
       shader.uniforms.sourcePaletteIndex = paletteIndex;
       shader.uniforms.sourceTerrainRepresentative = terrainRepresentative;
@@ -1630,20 +1746,17 @@ export class PaletteLightingRenderer {
         ${shader.fragmentShader}
       `;
       const indexExpression = mapped
-        ? `floor(texture2D(
-            sourcePaletteIndexMap,
-            ${terrain ? "sourceTerrainMapUv(vMapUv)" : "vMapUv"}
-          ).r * 255.0 + 0.5)`
+        ? `floor(texture2D(sourcePaletteIndexMap, vMapUv).r * 255.0 + 0.5)`
         : "sourcePaletteIndex";
       const terrainIndexExpression = `
-        vec2 exactSourceTerrainUv = sourceTerrainMapUv(vMapUv);
+        vec2 exactSourceTerrainUv = sourceTerrainUnitUv(vMapUv);
         float fullSourcePaletteIndex = floor(texture2D(
           sourcePaletteIndexMap,
-          exactSourceTerrainUv
+          sourceTerrainSampleUv(exactSourceTerrainUv, sourceTerrainFullTextureSize())
         ).r * 255.0 + 0.5);
         float reducedSourcePaletteIndex = floor(texture2D(
           sourceTerrainReducedIndexMap,
-          sourceTerrainReducedUv(exactSourceTerrainUv)
+          sourceTerrainSampleUv(exactSourceTerrainUv, 16.0)
         ).r * 255.0 + 0.5);
         float reducedTexture = sourceTerrainReducedIndexValid * step(
           sourceTerrainReducedTextureCutoff,
@@ -1687,7 +1800,7 @@ export class PaletteLightingRenderer {
       if (modelPlaneVisibility) injectSourceModelVisibility(shader);
     };
     material.customProgramCacheKey = () => (
-      `source-palette-index-v6:${mapped ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
+      `source-palette-index-v7:${isMapped() ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
       `${modelPlaneVisibility ? "model-plane" : "ordinary"}:${terrain ? "terrain-raster" : "ordinary-raster"}`
     );
     material.needsUpdate = true;
@@ -1718,6 +1831,11 @@ export class PaletteLightingRenderer {
         alphaMap?: THREE.Texture | null;
         map?: THREE.Texture | null;
       };
+      // Three.js only rebuilds a program when the material's version changes,
+      // so mutating map, alphaMap, alphaTest or the palette-index binding below
+      // would otherwise leave the material drawing through a program compiled
+      // for a different set of samplers.
+      const programInputs = sourceIndexProgramInputs(indexMaterial, binding.indexMap.value);
       if ("map" in sourceMaterial) {
         indexMaterial.map = sourceMaterial.map;
         binding.indexMap.value = sourceMaterial.map
@@ -1737,6 +1855,9 @@ export class PaletteLightingRenderer {
       if ("alphaMap" in sourceMaterial) indexMaterial.alphaMap = sourceMaterial.alphaMap;
       indexMaterial.alphaTest = sourceMaterial.alphaTest;
       indexMaterial.side = sourceMaterial.side;
+      if (sourceIndexProgramInputs(indexMaterial, binding.indexMap.value) !== programInputs) {
+        indexMaterial.needsUpdate = true;
+      }
       binding.maskTransfer.value = maskTransfer;
       if (node instanceof THREE.Mesh && node.geometry.getAttribute("sourceFace")) {
         this.injectTerrainVisibility(binding.material);
@@ -1911,5 +2032,21 @@ export class PaletteLightingRenderer {
       for (const swap of transferSwaps) swap.material.map = swap.map;
       for (const entry of hiddenObjects) entry.node.visible = entry.visible;
     }
+  }
+
+  /**
+   * Reads back the auxiliary buffers the renderer already produces for the
+   * frame that `render` last drew. A texture defect and a lighting defect look
+   * identical in the final colour image, so a comparison harness needs the
+   * palette index, the shade level, and the geometry ownership separately.
+   */
+  readSourceFrameBuffers(): SourceFrameBuffers {
+    const width = this.sourceIndexTarget.width;
+    const height = this.sourceIndexTarget.height;
+    const indices = new Uint8Array(width * height * 4);
+    const tiles = new Uint8Array(width * height * 4);
+    this.renderer.readRenderTargetPixels(this.sourceIndexTarget, 0, 0, width, height, indices);
+    this.renderer.readRenderTargetPixels(this.sourceTileTarget, 0, 0, width, height, tiles);
+    return { width, height, indices, tiles };
   }
 }

@@ -9,6 +9,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
+    "frames": "npm run build && node scripts/capture-frames.mjs",
     "check": "npm run test && npm run build"
   },
   "dependencies": {

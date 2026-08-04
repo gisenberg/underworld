@@ -50,6 +50,32 @@ interface LevelRuntime {
   activation: ActivationSystem;
 }
 
+/** One captured frame, with the byte buffers base64 encoded so the capture
+ * harness can carry them out of the page. */
+export interface CapturedSourceFrame {
+  width: number;
+  height: number;
+  indices: string;
+  tiles: string;
+  worldX: number;
+  mapY: number;
+  eyeHeight: number;
+  yaw: number;
+  pitch: number;
+  lightProfile: number;
+}
+
+export interface SourceFrameCapture {
+  setPose(worldX: number, mapY: number, yaw: number, pitch?: number): void;
+  readFrame(): CapturedSourceFrame;
+}
+
+declare global {
+  interface Window {
+    uwSourceFrameCapture?: SourceFrameCapture;
+  }
+}
+
 function requiredElement<T extends Element>(selector: string): T {
   const element = document.querySelector<T>(selector);
   if (!element) throw new Error(`Missing required element ${selector}`);
@@ -1388,6 +1414,32 @@ async function start(): Promise<void> {
     }
     paletteLighting.render(scene, camera);
   });
+  if (search.has("capture")) {
+    // Frame oracle hook for scripts/capture-frames.mjs. It is only installed
+    // when the capture parameter is present so ordinary play carries no cost,
+    // and it reports the raw renderer buffers rather than the composited view
+    // because a texture defect and a lighting defect look identical in colour.
+    window.uwSourceFrameCapture = {
+      setPose: (worldX, mapY, yaw, pitch = 0) => {
+        player.setPose(worldX, mapY, yaw, pitch);
+      },
+      readFrame: () => {
+        const buffers = paletteLighting.readSourceFrameBuffers();
+        return {
+          width: buffers.width,
+          height: buffers.height,
+          indices: bytesToBase64(buffers.indices),
+          tiles: bytesToBase64(buffers.tiles),
+          worldX: Number(view.dataset.viewWorldX),
+          mapY: Number(view.dataset.viewMapY),
+          eyeHeight: Number(view.dataset.viewHeight),
+          yaw: Number(view.dataset.viewYaw),
+          pitch: Number(view.dataset.viewPitch),
+          lightProfile: Number(view.dataset.lightProfile ?? 0),
+        };
+      },
+    };
+  }
   if (search.get("victory") === "1") void handleVictory();
   if (search.get("void") === "1") launchIntoVoid();
 
