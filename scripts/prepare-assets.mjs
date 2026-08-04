@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, mkdirSync, statSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { spawnSync } from "node:child_process";
 
 const isoName = "Origin-Ultima-Underworld-I-II.iso";
 const sourceUrl = `https://archive.org/download/origin-ultima-underworld-i-ii/${isoName}`;
 const expectedSha1 = "ff9951d82857f8897071f8f3311403e04c11fb6c";
+const downloadAttempts = 6;
 
 async function sha1(path) {
   const hash = createHash("sha1");
@@ -14,13 +16,30 @@ async function sha1(path) {
   return hash.digest("hex");
 }
 
+async function download() {
+  for (let attempt = 1; attempt <= downloadAttempts; attempt += 1) {
+    try {
+      const response = await fetch(sourceUrl);
+      if (!response.ok || !response.body) {
+        throw new Error(`Asset download failed with HTTP ${response.status}`);
+      }
+      await pipeline(Readable.fromWeb(response.body), createWriteStream(isoName));
+      return;
+    } catch (error) {
+      rmSync(isoName, { force: true });
+      if (attempt === downloadAttempts) {
+        throw error;
+      }
+      const waitSeconds = Math.min(60, 5 * 2 ** (attempt - 1));
+      process.stdout.write(`Attempt ${attempt} failed (${error.message}); retrying in ${waitSeconds}s\n`);
+      await delay(waitSeconds * 1000);
+    }
+  }
+}
+
 if (!existsSync(isoName)) {
   process.stdout.write(`Downloading ${sourceUrl}\n`);
-  const response = await fetch(sourceUrl);
-  if (!response.ok || !response.body) {
-    throw new Error(`Asset download failed with HTTP ${response.status}`);
-  }
-  await pipeline(Readable.fromWeb(response.body), createWriteStream(isoName));
+  await download();
 }
 
 if (statSync(isoName).size !== 23_937_024) {
