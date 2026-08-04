@@ -33,7 +33,11 @@ import {
 import { parseBuiltInModels, type BuiltInModel } from "./models";
 import { parseBitmapFont, type BitmapFont } from "./bitmap-font";
 import { TextureAnimation } from "./texture-animation";
-import { parsePaletteLighting, type PaletteLightingData } from "./lighting";
+import {
+  attachSourcePaletteIndices,
+  parsePaletteLighting,
+  type PaletteLightingData,
+} from "./lighting";
 
 export interface GameAssets {
   level: Level;
@@ -130,6 +134,7 @@ function createTextures(
     texture.generateMipmaps = false;
     texture.flipY = true;
     texture.needsUpdate = true;
+    attachSourcePaletteIndices(texture, indices, archive.resolution, archive.resolution);
     const animation = animations.get(index);
     if (textureAnimation && animation) {
       textureAnimation.add(
@@ -167,6 +172,7 @@ function createGraphicTextures(
     texture.generateMipmaps = false;
     texture.flipY = true;
     texture.needsUpdate = true;
+    attachSourcePaletteIndices(texture, frame.pixels, frame.width, frame.height);
     return texture;
   });
 }
@@ -192,6 +198,7 @@ function createFrameTextures(
     texture.generateMipmaps = false;
     texture.flipY = true;
     texture.needsUpdate = true;
+    attachSourcePaletteIndices(texture, frame.pixels, frame.width, frame.height);
     return texture;
   });
 }
@@ -215,6 +222,7 @@ function createCritterTextures(critter: DecodedCritter, palette: Uint8Array): Cr
       texture.generateMipmaps = false;
       texture.flipY = true;
       texture.needsUpdate = true;
+      attachSourcePaletteIndices(texture, frame.pixels, frame.width, frame.height);
       return { texture, width: frame.width, height: frame.height, hotspotX: frame.hotspotX, hotspotY: frame.hotspotY };
     }),
   };

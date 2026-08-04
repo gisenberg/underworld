@@ -110,11 +110,8 @@ describe("category-specific world objects", () => {
     expect(materials.filter((material) => material.map === modelTextures[28 + (gravestone.flags % 2)])).toHaveLength(1);
   });
 
-  it("preserves the source tile shade on texture-only special geometry", () => {
-    for (const itemId of [0x160, 0x161, 0x164, 0x166, 0x16d, 0x16e, 0x16f, 0x170, 0x17f]) {
-      expect(sourceObjectUsesTileShade(itemId)).toBe(true);
-    }
-    for (const itemId of [0x40, 0x140, 0x150, 0x165]) {
+  it("uses the executable's per-object shade for every object render category", () => {
+    for (const itemId of [0x40, 0x140, 0x150, 0x160, 0x161, 0x164, 0x165, 0x166, 0x16d, 0x16e, 0x16f, 0x170, 0x17f]) {
       expect(sourceObjectUsesTileShade(itemId)).toBe(false);
     }
   });
@@ -127,7 +124,125 @@ describe("category-specific world objects", () => {
     ));
     expect(forceFields.length).toBeGreaterThan(0);
     expect(forceFields.every((root) => root instanceof THREE.Mesh)).toBe(true);
-    expect(forceFields.every((root) => root.userData.sourceTileShade === true)).toBe(true);
+    expect(forceFields.every((root) => root.userData.sourceTileShade === false)).toBe(true);
+  });
+
+  it("renders shipped pillars, controls, writing, and tmaps from their executable models", () => {
+    const expectedTriangles = new Map([
+      [0x160, 8],
+      [0x161, 2],
+      [0x166, 2],
+      [0x16d, 2],
+      [0x16e, 2],
+      [0x16f, 2],
+      [0x170, 2],
+    ]);
+    const remaining = new Set(expectedTriangles.keys());
+    const builtInModels = parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE")));
+    for (let levelIndex = 0; levelIndex < 9 && remaining.size > 0; levelIndex += 1) {
+      const level = parseLevel(archive, levelIndex);
+      const world = new WorldObjects(level, { ...assets, builtInModels });
+      for (const itemId of [...remaining]) {
+        const object = level.objects.find((candidate) => candidate.itemId === itemId);
+        if (!object) continue;
+        const root = world.group.children.find((child) => child.userData.object === object)!;
+        let triangleCount = 0;
+        root.traverse((node) => {
+          if (node instanceof THREE.Mesh) {
+            triangleCount += (node.geometry.getAttribute("position")?.count ?? 0) / 3;
+          }
+        });
+        expect(triangleCount).toBe(expectedTriangles.get(itemId));
+        expect(root.userData.sourceTileShade).toBe(false);
+        remaining.delete(itemId);
+      }
+    }
+    expect(remaining).toEqual(new Set());
+  });
+
+  it("renders portcullis bars with model 0x0c's exact palette index", () => {
+    let tested = false;
+    for (let levelIndex = 0; levelIndex < 9 && !tested; levelIndex += 1) {
+      const level = parseLevel(archive, levelIndex);
+      const portcullis = level.objects.find((object) => (
+        object.itemId >= 0x140 && object.itemId <= 0x14f && (object.itemId & 7) === 6
+      ));
+      if (!portcullis) continue;
+      const world = new WorldObjects(level, assets);
+      const indices: number[] = [];
+      for (const root of world.group.children.filter((child) => child.userData.object === portcullis)) {
+        root.traverse((node) => {
+          if (!(node instanceof THREE.Mesh)) return;
+          const materials = Array.isArray(node.material) ? node.material : [node.material];
+          for (const material of materials) {
+            if (Number.isInteger(material.userData.sourcePaletteIndex)) {
+              indices.push(material.userData.sourcePaletteIndex as number);
+            }
+          }
+        });
+      }
+      expect(indices).toContain(0x68);
+      tested = true;
+    }
+    expect(tested).toBe(true);
+  });
+
+  it("renders normal and secret doors from the executable's solid leaf models", () => {
+    const builtInModels = parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE")));
+    const testedStyles = new Set<number>();
+    for (let levelIndex = 0; levelIndex < 9 && testedStyles.size < 2; levelIndex += 1) {
+      const level = parseLevel(archive, levelIndex);
+      for (const door of level.objects.filter((object) => (
+        object.itemId >= 0x140 && object.itemId <= 0x14f &&
+        ((object.itemId & 7) < 6 || (object.itemId & 7) === 7)
+      ))) {
+        const style = door.itemId & 7;
+        const category = style === 7 ? 7 : 0;
+        if (testedStyles.has(category)) continue;
+        const world = new WorldObjects(level, { ...assets, builtInModels });
+        const meshes: THREE.Mesh[] = [];
+        world.group.traverse((node) => {
+          if (node instanceof THREE.Mesh && node.userData.door?.object === door) meshes.push(node);
+        });
+        expect(meshes).toHaveLength(2);
+        expect(meshes.reduce((count, mesh) => (
+          count + (mesh.geometry.getAttribute("position")?.count ?? 0) / 3
+        ), 0)).toBe(12);
+        const paletteMaterial = meshes
+          .map((mesh) => mesh.material as THREE.MeshBasicMaterial)
+          .find((material) => material.map === null);
+        const mappedMaterial = meshes
+          .map((mesh) => mesh.material as THREE.MeshBasicMaterial)
+          .find((material) => material.map !== null);
+        expect(paletteMaterial?.userData.sourcePaletteIndex).toBe(0xec);
+        expect(mappedMaterial).toBeDefined();
+        testedStyles.add(category);
+      }
+    }
+    expect(testedStyles).toEqual(new Set([0, 7]));
+  });
+
+  it("renders bridges from executable model 0x02 with object shade ownership", () => {
+    const level = parseLevel(archive, 0);
+    const bridge = level.objects.find((object) => object.itemId === 0x164)!;
+    const world = new WorldObjects(level, {
+      ...assets,
+      builtInModels: parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE"))),
+    });
+    const root = world.group.children.find((child) => child.userData.object === bridge)!;
+    expect(root.userData.sourceTileShade).toBe(false);
+    const meshes: THREE.Mesh[] = [];
+    root.traverse((node) => {
+      if (node instanceof THREE.Mesh) meshes.push(node);
+    });
+    expect(meshes).toHaveLength(2);
+    expect(meshes.reduce((count, mesh) => (
+      count + (mesh.geometry.getAttribute("position")?.count ?? 0) / 3
+    ), 0)).toBe(8);
+    const paletteMaterial = meshes
+      .map((mesh) => mesh.material as THREE.MeshBasicMaterial)
+      .find((material) => material.map === null);
+    expect(paletteMaterial?.userData.sourcePaletteIndex).toBe(0xec);
   });
 
   it("uses the executable's fixed safe point for each sleep-reset tile shape", () => {
@@ -844,7 +959,7 @@ describe("category-specific world objects", () => {
     expect(world.doorMotionState(door)).toBe("opening");
     for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
 
-    playerPosition = { worldX: 22.3, mapY: 5.5, height: floorHeight };
+    playerPosition = { worldX: 22.25, mapY: 5.55, height: floorHeight };
     expect(world.useObject(door)).toBe(true);
     let reversedForPlayer = false;
     for (let frame = 0; frame < 30; frame += 1) {

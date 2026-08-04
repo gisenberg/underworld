@@ -4,6 +4,7 @@ export interface ModelVertex {
   z: number;
   u: number;
   v: number;
+  variableCeiling?: boolean;
 }
 
 export interface ModelTriangle {
@@ -16,6 +17,7 @@ export interface ModelTriangle {
 export interface BuiltInModel {
   index: number;
   extents: [number, number, number];
+  origin: [number, number, number];
   triangles: ModelTriangle[];
 }
 
@@ -80,7 +82,14 @@ function paletteIndex(modelIndex: number, colorOffset: number): number {
 }
 
 function cloneVertex(position: ModelVertex, u = 0, v = 0): ModelVertex {
-  return { x: position.x, y: position.y, z: position.z, u, v };
+  return {
+    x: position.x,
+    y: position.y,
+    z: position.z,
+    u,
+    v,
+    ...(position.variableCeiling ? { variableCeiling: true } : {}),
+  };
 }
 
 function addPolygon(
@@ -116,6 +125,7 @@ function parseNode(
   modelIndex: number,
   vertices: ModelVertex[],
   triangles: ModelTriangle[],
+  modelState: { origin: [number, number, number] },
   initialColor: number,
   recursionDepth = 0,
 ): void {
@@ -129,7 +139,8 @@ function parseNode(
     if (command === 0x0000) return;
 
     if (command === 0x0078) {
-      reader.vertexNumber();
+      const origin = requireVertex(vertices, reader.vertexNumber());
+      modelState.origin = [origin.x, origin.y, origin.z];
       reader.fixed(); reader.fixed(); reader.fixed(); reader.word();
     } else if (command === 0x004a) {
       reader.fixed(); reader.fixed(); reader.fixed();
@@ -138,7 +149,7 @@ function parseNode(
       const relative = reader.word();
       const returnPosition = reader.position;
       reader.seek(returnPosition - ((-relative) & 0xffff));
-      parseNode(reader, modelIndex, vertices, triangles, color, recursionDepth + 1);
+      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
       reader.seek(returnPosition);
     } else if (command === 0x007a) {
       const vertex = { x: reader.fixed(), y: reader.fixed(), z: reader.fixed(), u: 0, v: 0 };
@@ -171,6 +182,7 @@ function parseNode(
       reader.word();
       const destination = reader.vertexNumber();
       source.z = 32;
+      source.variableCeiling = true;
       storeVertex(vertices, destination, source);
     } else if (command === 0x0058) {
       reader.word();
@@ -205,9 +217,9 @@ function parseNode(
       const right = reader.word() + reader.position;
       const returnPosition = reader.position;
       reader.seek(left);
-      parseNode(reader, modelIndex, vertices, triangles, color, recursionDepth + 1);
+      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
       reader.seek(right);
-      parseNode(reader, modelIndex, vertices, triangles, color, recursionDepth + 1);
+      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
       reader.seek(returnPosition);
     } else if (command === 0x0014) {
       reader.vertexNumber();
@@ -259,8 +271,9 @@ export function parseBuiltInModels(executable: Uint8Array): BuiltInModel[] {
     reader.dword();
     const extents: [number, number, number] = [reader.fixed(), reader.fixed(), reader.fixed()];
     const triangles: ModelTriangle[] = [];
-    parseNode(reader, modelIndex, [], triangles, 0);
-    return { index: modelIndex, extents, triangles };
+    const modelState = { origin: [0, 0, 0] as [number, number, number] };
+    parseNode(reader, modelIndex, [], triangles, modelState, 0);
+    return { index: modelIndex, extents, origin: modelState.origin, triangles };
   });
 }
 

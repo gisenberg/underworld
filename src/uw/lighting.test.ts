@@ -1,9 +1,13 @@
 import { readFileSync } from "node:fs";
+import * as THREE from "three";
 import { describe, expect, it } from "vitest";
+import { parsePalette } from "./formats";
 import {
+  attachSourcePaletteIndices,
   parsePaletteLighting,
   sourceObjectShadeLevel,
   sourceStaticObjectCoordinates,
+  sourcePaletteIndexTexture,
   sourceTileDistanceBand,
   sourceTransferColourIndex,
   vanillaSquareRoot,
@@ -60,5 +64,21 @@ describe("UW1 palette lighting", () => {
       mapY: 20.8125,
       height: 2.5,
     });
+  });
+
+  it("preserves exact source indices when equal palette colours light differently", () => {
+    const palette = parsePalette(new Uint8Array(readFileSync("original/UW/DATA/PALS.DAT")));
+    expect([...palette.slice(1 * 4, 1 * 4 + 3)]).toEqual([...palette.slice(3 * 4, 3 * 4 + 3)]);
+    const mappings = new Uint8Array(readFileSync("original/UW/DATA/LIGHT.DAT"));
+    expect(mappings[1 + 14 * 256]).toBe(1);
+    expect(mappings[3 + 14 * 256]).toBe(3);
+
+    const texture = new THREE.DataTexture();
+    texture.flipY = true;
+    const indices = Uint8Array.of(1, 3, 0xfe);
+    const attached = attachSourcePaletteIndices(texture, indices, 3, 1);
+    expect(sourcePaletteIndexTexture(texture)).toBe(attached);
+    expect([...(attached.image.data as Uint8Array)]).toEqual([1, 3, 0xfe]);
+    expect(attached.flipY).toBe(true);
   });
 });

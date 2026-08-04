@@ -162,6 +162,30 @@ function dataTexture(data: Uint8Array, width: number, height: number, format: TH
   return texture;
 }
 
+const sourcePaletteIndexTextures = new WeakMap<THREE.Texture, THREE.DataTexture>();
+
+export function attachSourcePaletteIndices(
+  texture: THREE.Texture,
+  indices: Uint8Array,
+  width: number,
+  height: number,
+): THREE.DataTexture {
+  if (indices.byteLength !== width * height) {
+    throw new RangeError(`Palette-index texture has ${indices.byteLength} pixels instead of ${width * height}`);
+  }
+  const indexTexture = dataTexture(indices.slice(), width, height, THREE.RedFormat);
+  indexTexture.wrapS = texture.wrapS;
+  indexTexture.wrapT = texture.wrapT;
+  indexTexture.flipY = texture.flipY;
+  indexTexture.needsUpdate = true;
+  sourcePaletteIndexTextures.set(texture, indexTexture);
+  return indexTexture;
+}
+
+export function sourcePaletteIndexTexture(texture: THREE.Texture): THREE.DataTexture | undefined {
+  return sourcePaletteIndexTextures.get(texture);
+}
+
 function createColourIndexLookup(palette: Uint8Array): THREE.DataTexture {
   const size = 64;
   const width = 512;
@@ -202,6 +226,8 @@ function createColourIndexLookup(palette: Uint8Array): THREE.DataTexture {
 export class PaletteLightingRenderer {
   private readonly target: THREE.WebGLRenderTarget;
   private readonly underTarget: THREE.WebGLRenderTarget;
+  private readonly sourceIndexTarget: THREE.WebGLRenderTarget;
+  private readonly underSourceIndexTarget: THREE.WebGLRenderTarget;
   private readonly sourceTileTarget: THREE.WebGLRenderTarget;
   private readonly sourceTileMaterial: THREE.ShaderMaterial;
   private readonly profiles: readonly ShadeProfile[];
@@ -215,6 +241,17 @@ export class PaletteLightingRenderer {
     source: THREE.Material[];
     ownership: THREE.Material[];
   }>();
+  private readonly sourceIndexObjectMaterials = new WeakMap<THREE.Object3D, {
+    source: THREE.Material[];
+    bindings: Array<{
+      material: THREE.Material;
+      indexMap: { value: THREE.Texture | null };
+      paletteIndex: { value: number };
+      valid: { value: number };
+      maskTransfer: { value: boolean };
+    }>;
+  }>();
+  private readonly sourceIndexBackground = new THREE.Color(0, 0, 1);
   private readonly sourceObjectPosition = new THREE.Vector3();
   private lightProfile = 0;
   private hallucinating = false;
@@ -263,6 +300,22 @@ export class PaletteLightingRenderer {
       stencilBuffer: false,
     });
     this.underTarget.texture.colorSpace = THREE.SRGBColorSpace;
+    this.sourceIndexTarget = new THREE.WebGLRenderTarget(width, height, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.underSourceIndexTarget = new THREE.WebGLRenderTarget(width, height, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
     const sourceTileDepth = new THREE.DepthTexture(width, height, THREE.UnsignedIntType);
     sourceTileDepth.format = THREE.DepthFormat;
     this.sourceTileTarget = new THREE.WebGLRenderTarget(width, height, {
@@ -307,6 +360,8 @@ export class PaletteLightingRenderer {
       uniforms: {
         sourceTexture: { value: this.target.texture },
         underTexture: { value: this.underTarget.texture },
+        sourceIndices: { value: this.sourceIndexTarget.texture },
+        underSourceIndices: { value: this.underSourceIndexTarget.texture },
         sourceDepth: { value: depthTexture },
         sourceTiles: { value: this.sourceTileTarget.texture },
         sourceTileDepth: { value: sourceTileDepth },
@@ -335,6 +390,8 @@ export class PaletteLightingRenderer {
         varying vec2 screenUv;
         uniform sampler2D sourceTexture;
         uniform sampler2D underTexture;
+        uniform sampler2D sourceIndices;
+        uniform sampler2D underSourceIndices;
         uniform sampler2D sourceDepth;
         uniform sampler2D sourceTiles;
         uniform sampler2D sourceTileDepth;
@@ -378,9 +435,15 @@ export class PaletteLightingRenderer {
             return;
           }
           vec3 source = texture2D(sourceTexture, screenUv).rgb;
-          float sourceIndex = sourcePaletteIndex(source);
+          vec4 encodedSourceIndex = texture2D(sourceIndices, screenUv);
+          float sourceIndex = encodedSourceIndex.b > 0.5
+            ? floor(encodedSourceIndex.r * 255.0 + 0.5)
+            : sourcePaletteIndex(source);
           if (sourceIndex >= 251.0) {
-            float underlyingIndex = sourcePaletteIndex(texture2D(underTexture, screenUv).rgb);
+            vec4 encodedUnderlyingIndex = texture2D(underSourceIndices, screenUv);
+            float underlyingIndex = encodedUnderlyingIndex.b > 0.5
+              ? floor(encodedUnderlyingIndex.r * 255.0 + 0.5)
+              : sourcePaletteIndex(texture2D(underTexture, screenUv).rgb);
             float table = sourceIndex - 251.0;
             sourceIndex = floor(texture2D(transferMappings, vec2(
               (underlyingIndex + 0.5) / 256.0,
@@ -475,13 +538,18 @@ export class PaletteLightingRenderer {
       this.transferMaskedTextures.set(texture, null);
       return undefined;
     }
+    const indexSource = sourcePaletteIndexTexture(texture)?.image.data as Uint8Array | undefined;
+    const hasExactIndices = indexSource?.byteLength === source.byteLength / 4;
     let masked: Uint8Array | undefined;
     for (let offset = 0; offset < source.byteLength; offset += 4) {
-      if (!this.transferColours.some((colour) =>
-        source[offset] === colour[0] &&
-        source[offset + 1] === colour[1] &&
-        source[offset + 2] === colour[2]
-      )) continue;
+      const transferPixel = hasExactIndices
+        ? indexSource![offset / 4]! >= 0xfb
+        : this.transferColours.some((colour) =>
+          source[offset] === colour[0] &&
+          source[offset + 1] === colour[1] &&
+          source[offset + 2] === colour[2]
+        );
+      if (!transferPixel) continue;
       masked ??= Uint8Array.from(source);
       masked[offset + 3] = 0;
     }
@@ -622,6 +690,134 @@ export class PaletteLightingRenderer {
     return Array.isArray(node.material) ? cached.ownership : cached.ownership[0]!;
   }
 
+  private createSourceIndexMaterial(source: THREE.Material): {
+    material: THREE.Material;
+    indexMap: { value: THREE.Texture | null };
+    paletteIndex: { value: number };
+    valid: { value: number };
+    maskTransfer: { value: boolean };
+  } {
+    const sourceWithMap = source as THREE.Material & { map?: THREE.Texture | null };
+    const mapped = sourceWithMap.map !== undefined && sourceWithMap.map !== null;
+    const indexMap = { value: mapped ? sourcePaletteIndexTexture(sourceWithMap.map!) ?? null : null };
+    const paletteIndex = { value: Number(source.userData.sourcePaletteIndex ?? 0) };
+    const valid = {
+      value: mapped
+        ? (indexMap.value ? 1 : 0)
+        : (Number.isInteger(source.userData.sourcePaletteIndex) ? 1 : 0),
+    };
+    const maskTransfer = { value: false };
+    const material = source.clone();
+    material.name = `${source.name || source.type} source-palette-index`;
+    material.blending = THREE.NoBlending;
+    material.transparent = false;
+    material.depthWrite = true;
+    material.toneMapped = false;
+    const fogMaterial = material as THREE.Material & { fog?: boolean };
+    if ("fog" in fogMaterial) fogMaterial.fog = false;
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.sourcePaletteIndexMap = indexMap;
+      shader.uniforms.sourcePaletteIndex = paletteIndex;
+      shader.uniforms.sourcePaletteIndexValid = valid;
+      shader.uniforms.sourceTransferMask = maskTransfer;
+      shader.fragmentShader = `
+        uniform sampler2D sourcePaletteIndexMap;
+        uniform float sourcePaletteIndex;
+        uniform float sourcePaletteIndexValid;
+        uniform bool sourceTransferMask;
+        ${shader.fragmentShader}
+      `;
+      const indexExpression = mapped
+        ? "floor(texture2D(sourcePaletteIndexMap, vMapUv).r * 255.0 + 0.5)"
+        : "sourcePaletteIndex";
+      shader.fragmentShader = shader.fragmentShader.replace(
+        "#include <opaque_fragment>",
+        `
+          float exactSourcePaletteIndex = ${indexExpression};
+          if (sourcePaletteIndexValid < 0.5) {
+            gl_FragColor = vec4(0.0);
+          } else {
+            if (sourceTransferMask && exactSourcePaletteIndex >= 251.0) discard;
+            gl_FragColor = vec4(exactSourcePaletteIndex / 255.0, 0.0, 1.0, 1.0);
+          }
+        `,
+      );
+    };
+    material.customProgramCacheKey = () => `source-palette-index-v1:${mapped ? "mapped" : "flat"}`;
+    material.needsUpdate = true;
+    return { material, indexMap, paletteIndex, valid, maskTransfer };
+  }
+
+  private sourceIndexMaterials(
+    node: THREE.Mesh | THREE.Sprite,
+    maskTransfer: boolean,
+  ): THREE.Material | THREE.Material[] {
+    const source = Array.isArray(node.material) ? node.material : [node.material];
+    let cached = this.sourceIndexObjectMaterials.get(node);
+    if (!cached || cached.source.length !== source.length || cached.source.some((material, index) => material !== source[index])) {
+      cached = {
+        source: [...source],
+        bindings: source.map((material) => this.createSourceIndexMaterial(material)),
+      };
+      this.sourceIndexObjectMaterials.set(node, cached);
+    }
+    for (let index = 0; index < source.length; index += 1) {
+      const sourceMaterial = source[index] as THREE.Material & {
+        alphaMap?: THREE.Texture | null;
+        map?: THREE.Texture | null;
+      };
+      const binding = cached.bindings[index]!;
+      const indexMaterial = binding.material as THREE.Material & {
+        alphaMap?: THREE.Texture | null;
+        map?: THREE.Texture | null;
+      };
+      if ("map" in sourceMaterial) {
+        indexMaterial.map = sourceMaterial.map;
+        binding.indexMap.value = sourceMaterial.map
+          ? sourcePaletteIndexTexture(sourceMaterial.map) ?? null
+          : null;
+        binding.valid.value = binding.indexMap.value ? 1 : 0;
+      } else {
+        binding.paletteIndex.value = Number(sourceMaterial.userData.sourcePaletteIndex ?? 0);
+        binding.valid.value = Number.isInteger(sourceMaterial.userData.sourcePaletteIndex) ? 1 : 0;
+      }
+      if ("alphaMap" in sourceMaterial) indexMaterial.alphaMap = sourceMaterial.alphaMap;
+      indexMaterial.alphaTest = sourceMaterial.alphaTest;
+      indexMaterial.side = sourceMaterial.side;
+      binding.maskTransfer.value = maskTransfer;
+    }
+    const materials = cached.bindings.map((binding) => binding.material);
+    return Array.isArray(node.material) ? materials : materials[0]!;
+  }
+
+  private renderSourcePaletteIndices(
+    scene: THREE.Scene,
+    camera: THREE.PerspectiveCamera,
+    target: THREE.WebGLRenderTarget,
+    maskTransfer: boolean,
+  ): void {
+    const swapped: Array<{
+      node: THREE.Mesh | THREE.Sprite;
+      material: THREE.Material | THREE.Material[];
+    }> = [];
+    scene.traverse((node) => {
+      if (!(node instanceof THREE.Mesh || node instanceof THREE.Sprite)) return;
+      swapped.push({ node, material: node.material });
+      node.material = this.sourceIndexMaterials(node, maskTransfer);
+    });
+    const background = scene.background;
+    try {
+      // The DOS destination framebuffer is cleared to palette index 0.
+      // Blue is the validity channel in this auxiliary target, not a display colour.
+      scene.background = this.sourceIndexBackground;
+      this.renderer.setRenderTarget(target);
+      this.renderer.render(scene, camera);
+    } finally {
+      scene.background = background;
+      for (const entry of swapped) entry.node.material = entry.material;
+    }
+  }
+
   private renderSourceTileOwnership(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
     const hidden: Array<{ node: THREE.Object3D; visible: boolean }> = [];
     const swapped: Array<{
@@ -723,6 +919,8 @@ export class PaletteLightingRenderer {
     this.material.uniforms.projectionInverse!.value.copy(camera.projectionMatrixInverse);
     this.material.uniforms.viewInverse!.value.copy(camera.matrixWorld);
     this.renderSourceTileOwnership(scene, camera);
+    this.renderSourcePaletteIndices(scene, camera, this.underSourceIndexTarget, true);
+    this.renderSourcePaletteIndices(scene, camera, this.sourceIndexTarget, false);
     const swaps = this.maskTransferPixels(scene);
     this.renderer.setRenderTarget(this.underTarget);
     this.renderer.render(scene, camera);

@@ -20,5 +20,29 @@ describe("original UW.EXE built-in models", () => {
     expect(mapped).toHaveLength(4);
     expect(mapped.every((triangle) => triangle.textureNumber === 6)).toBe(true);
     expect(mapped.some((triangle) => triangle.vertices.some((vertex) => vertex.v === 0x4000 / 0xffff))).toBe(true);
+
+    for (const modelIndex of [0x0e, 0x0f]) {
+      const door = models[modelIndex]!;
+      expect(door.origin).toEqual([0.25, 0.015625, 0.40625]);
+      expect(door.extents).toEqual([0.75, 0.8125, 0.03125]);
+      expect(door.triangles.filter((triangle) => triangle.faceKind === "palette")).toHaveLength(8);
+      expect(door.triangles.filter((triangle) => triangle.faceKind !== "palette")).toHaveLength(4);
+    }
+    expect(models[0x0e]!.triangles.filter((triangle) => triangle.faceKind === "texture")).toHaveLength(4);
+    expect(models[0x0f]!.triangles.filter((triangle) => triangle.faceKind === "tmap")).toHaveLength(4);
+    expect(models[0x01]!.triangles.some((triangle) => (
+      triangle.vertices.some((vertex) => vertex.variableCeiling)
+    ))).toBe(true);
+    expect(models[0x02]).toMatchObject({
+      extents: [1, 0.0625, 1],
+      origin: [0.0625, 0.0625, 0.03125],
+    });
+    expect(models[0x02]!.triangles.filter((triangle) => triangle.faceKind === "palette")).toHaveLength(4);
+    expect(models[0x02]!.triangles.filter((triangle) => triangle.faceKind === "tmap")).toHaveLength(4);
+    expect(models[0x0a]!.triangles.filter((triangle) => triangle.faceKind === "texture")).toHaveLength(8);
+    for (const modelIndex of [0x10, 0x11, 0x12, 0x14]) {
+      expect(models[modelIndex]!.triangles.filter((triangle) => triangle.faceKind === "texture")).toHaveLength(2);
+    }
+    expect(models[0x16]!.triangles.filter((triangle) => triangle.faceKind === "tmap")).toHaveLength(2);
   });
 });

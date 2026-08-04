@@ -42,8 +42,8 @@ const PORTCULLIS_STYLE = 6;
 const SECRET_DOOR_STYLE = 7;
 const PILLAR_ID = 0x160;
 const BRIDGE_ID = 0x164;
-const DOOR_WIDTH = 2 / 3;
-const DOOR_HEIGHT = 7 / 8;
+const DOOR_WIDTH = 1 / 2;
+const DOOR_HEIGHT = 13 / 16;
 const DOOR_TRAVEL_SECONDS = 1.3;
 const PORTCULLIS_LIFT = 11 / 12;
 const OBJECT_SIZE = 0.25;
@@ -1379,15 +1379,8 @@ function isTmapObject(object: LevelObject): boolean {
 }
 
 export function sourceObjectUsesTileShade(itemId: number): boolean {
-  return itemId === 0x16d ||
-    itemId === 0x16e ||
-    itemId === 0x16f ||
-    itemId === PILLAR_ID ||
-    itemId === BRIDGE_ID ||
-    itemId === 0x161 ||
-    itemId === 0x162 ||
-    itemId === 0x166 ||
-    itemId >= 0x170 && itemId <= 0x17f;
+  void itemId;
+  return false;
 }
 
 function addOrdinarySprite(
@@ -1544,6 +1537,15 @@ function addDecal(group: THREE.Group, object: LevelObject, assets: WorldObjectAs
   else texture = assets.decalTextures[object.itemId & 0x0f];
   if (!texture) return;
 
+  const modelIndex = object.itemId === 0x161
+    ? 0x10
+    : object.itemId === 0x162
+      ? 0x11
+      : object.itemId === 0x166
+        ? 0x12
+        : 0x14;
+  if (addMappedBuiltInModel(group, object, assets.builtInModels[modelIndex], texture, assets)) return;
+
   let x = object.tileX;
   let mapY = object.tileY;
   switch (object.heading & 7) {
@@ -1573,6 +1575,7 @@ function addTmapObject(group: THREE.Group, level: Level, object: LevelObject, as
   const mappingIndex = object.owner < level.wallTextureMap.length ? object.owner : 0;
   const texture = assets.wallTextures[level.wallTextureMap[mappingIndex]!];
   if (!texture) return;
+  if (addMappedBuiltInModel(group, object, assets.builtInModels[0x16], texture, assets)) return;
 
   const xFraction = object.x > 4 ? object.x + 1 : object.x;
   const yFraction = object.y > 4 ? object.y + 1 : object.y;
@@ -1598,8 +1601,16 @@ function addPillar(group: THREE.Group, level: Level, object: LevelObject, assets
   if (!texture || !tile) return;
   const floor = tile.floorHeight * HEIGHT_SCALE;
   const height = CEILING_HEIGHT * HEIGHT_SCALE - floor;
+  if (addMappedBuiltInModel(
+    group,
+    object,
+    assets.builtInModels[0x0a],
+    texture,
+    assets,
+    { variableCeilingHeight: CEILING_HEIGHT * HEIGHT_SCALE - object.z * HEIGHT_SCALE },
+  )) return;
   const mesh = new THREE.Mesh(
-    new THREE.BoxGeometry(0.05, height, 0.05),
+    new THREE.BoxGeometry(0.125, height, 0.125),
     basicMaterial(texture, true),
   );
   const position = objectPosition(object);
@@ -1615,19 +1626,22 @@ function addBridge(group: THREE.Group, level: Level, object: LevelObject, assets
     ? assets.modelTextures[30 + textureSelector]
     : assets.floorTextures[level.floorTextureMap[textureSelector - 2] ?? level.floorTextureMap[0]!];
   if (!texture) return;
-  const thickness = 0.15;
-  const mesh = new THREE.Mesh(
-    new THREE.BoxGeometry(1.2, thickness, 1.2),
+  const exactBridge = buildBuiltInModelGroup(assets.builtInModels[0x02], assets, {
+    mappedTextureOverride: texture,
+    mappedTextureTransparent: textureSelector < 2,
+  });
+  const bridge = exactBridge ?? new THREE.Mesh(
+    new THREE.BoxGeometry(1, 1 / 16, 1),
     basicMaterial(texture, textureSelector < 2),
   );
-  mesh.position.set(
+  bridge.position.set(
     object.tileX + 0.5,
-    object.z * HEIGHT_SCALE + thickness / 2,
+    object.z * HEIGHT_SCALE + (exactBridge ? 0 : 1 / 32),
     -(object.tileY + 0.5),
   );
-  mesh.name = objectName(object);
-  mesh.userData.object = object;
-  group.add(mesh);
+  bridge.name = objectName(object);
+  bridge.userData.object = object;
+  group.add(bridge);
 }
 
 export function sourcePaletteColour(palette: Uint8Array, colourIndex: number): THREE.Color {
@@ -1645,13 +1659,19 @@ export function sourceBuiltInModelTextureIndex(modelIndex: number, objectFlags: 
   return undefined;
 }
 
-function addBuiltInModel(
-  group: THREE.Group,
-  object: LevelObject,
+interface BuiltInModelRenderOptions {
+  mappedTextureIndex?: number;
+  mappedTextureOverride?: THREE.Texture;
+  mappedTextureTransparent?: boolean;
+  variableCeilingHeight?: number;
+}
+
+function buildBuiltInModelGroup(
   model: BuiltInModel | undefined,
   assets: Pick<WorldObjectAssets, "modelTextures" | "palette">,
-): boolean {
-  if (!model || model.triangles.length === 0 || assets.palette.length !== 256 * 4) return false;
+  options: BuiltInModelRenderOptions = {},
+): THREE.Group | undefined {
+  if (!model || model.triangles.length === 0 || assets.palette.length !== 256 * 4) return undefined;
   const buckets = new Map<string, {
     colorIndex: number;
     mapped: boolean;
@@ -1667,32 +1687,78 @@ function addBuiltInModel(
       buckets.set(key, bucket);
     }
     for (const vertex of triangle.vertices) {
-      bucket.positions.push(vertex.x, vertex.z, -vertex.y);
+      const verticalOrigin = model.origin[2] - model.extents[1] / 2;
+      const verticalPosition = vertex.variableCeiling && options.variableCeilingHeight !== undefined
+        ? options.variableCeilingHeight
+        : vertex.z - verticalOrigin;
+      bucket.positions.push(
+        vertex.x - model.origin[0],
+        verticalPosition,
+        -(vertex.y - model.origin[1]),
+      );
       bucket.uvs.push(vertex.u, vertex.v);
     }
   }
 
   const modelGroup = new THREE.Group();
-  const mappedTextureIndex = sourceBuiltInModelTextureIndex(model.index, object.flags);
   for (const bucket of buckets.values()) {
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(bucket.positions, 3));
     if (bucket.mapped) geometry.setAttribute("uv", new THREE.Float32BufferAttribute(bucket.uvs, 2));
     geometry.computeBoundingSphere();
-    const texture = bucket.mapped && mappedTextureIndex !== undefined
-      ? assets.modelTextures[mappedTextureIndex]
+    const texture = bucket.mapped
+      ? options.mappedTextureOverride ?? (
+          options.mappedTextureIndex === undefined ? undefined : assets.modelTextures[options.mappedTextureIndex]
+        )
       : undefined;
     const material = texture
-      ? basicMaterial(texture, true)
+      ? basicMaterial(texture, options.mappedTextureTransparent ?? true)
       : new THREE.MeshBasicMaterial({
         color: sourcePaletteColour(assets.palette, bucket.colorIndex),
         fog: true,
         side: THREE.DoubleSide,
       });
+    if (!texture) material.userData.sourcePaletteIndex = bucket.colorIndex;
     modelGroup.add(new THREE.Mesh(geometry, material));
   }
+  return modelGroup;
+}
+
+function addBuiltInModel(
+  group: THREE.Group,
+  object: LevelObject,
+  model: BuiltInModel | undefined,
+  assets: Pick<WorldObjectAssets, "modelTextures" | "palette">,
+): boolean {
+  const modelGroup = buildBuiltInModelGroup(
+    model,
+    assets,
+    { mappedTextureIndex: model ? sourceBuiltInModelTextureIndex(model.index, object.flags) : undefined },
+  );
+  if (!modelGroup) return false;
   modelGroup.position.copy(objectPosition(object));
-  modelGroup.rotation.y = object.heading * Math.PI / 4;
+  modelGroup.rotation.y = headingAngle(object.heading);
+  modelGroup.name = objectName(object);
+  modelGroup.userData.object = object;
+  group.add(modelGroup);
+  return true;
+}
+
+function addMappedBuiltInModel(
+  group: THREE.Group,
+  object: LevelObject,
+  model: BuiltInModel | undefined,
+  texture: THREE.Texture,
+  assets: Pick<WorldObjectAssets, "modelTextures" | "palette">,
+  options: Omit<BuiltInModelRenderOptions, "mappedTextureOverride"> = {},
+): boolean {
+  const modelGroup = buildBuiltInModelGroup(model, assets, {
+    ...options,
+    mappedTextureOverride: texture,
+  });
+  if (!modelGroup) return false;
+  modelGroup.position.copy(objectPosition(object));
+  modelGroup.rotation.y = headingAngle(object.heading);
   modelGroup.name = objectName(object);
   modelGroup.userData.object = object;
   group.add(modelGroup);
@@ -1715,10 +1781,12 @@ function addFramePiece(
   frame.add(new THREE.Mesh(quadGeometry(x0, x1, y0, y1, u0, u1, v0, v1), material));
 }
 
-function buildPortcullisLeaf(): { leaf: THREE.Group; pickables: THREE.Mesh[] } {
+function buildPortcullisLeaf(palette: Uint8Array): { leaf: THREE.Group; pickables: THREE.Mesh[] } {
   const leaf = new THREE.Group();
   const pickables: THREE.Mesh[] = [];
-  const material = new THREE.MeshBasicMaterial({ color: 0x777b78, fog: true });
+  const paletteIndex = 0x68;
+  const material = new THREE.MeshBasicMaterial({ color: sourcePaletteColour(palette, paletteIndex), fog: true });
+  material.userData.sourcePaletteIndex = paletteIndex;
   const radius = 0.025;
 
   for (const x of [-DOOR_WIDTH / 3, 0, DOOR_WIDTH / 3]) {
@@ -1766,26 +1834,33 @@ function buildDoor(
   const baseHeight = bridge ? bridge.z * HEIGHT_SCALE : floorHeight;
   const ceiling = CEILING_HEIGHT * HEIGHT_SCALE;
 
-  const frame = new THREE.Group();
+  const frameHeight = ceiling - baseHeight;
+  const exactFrame = buildBuiltInModelGroup(assets.builtInModels[0x01], assets, {
+    mappedTextureOverride: wallTexture,
+    mappedTextureTransparent: false,
+    variableCeilingHeight: frameHeight,
+  });
+  const frame = exactFrame ?? new THREE.Group();
   frame.position.set(frameCenter.x, baseHeight, -frameCenter.y);
   frame.rotation.y = closedAngle;
   frame.name = `${objectName(object)} frame`;
-  const frameMaterial = basicMaterial(wallTexture, false);
-  const frameHeight = ceiling - baseHeight;
-  addFramePiece(frame, frameMaterial, -0.5, -DOOR_WIDTH / 2, 0, frameHeight, 0, 1 / 6, 0, frameHeight);
-  addFramePiece(frame, frameMaterial, DOOR_WIDTH / 2, 0.5, 0, frameHeight, 5 / 6, 1, 0, frameHeight);
-  addFramePiece(
-    frame,
-    frameMaterial,
-    -DOOR_WIDTH / 2,
-    DOOR_WIDTH / 2,
-    DOOR_HEIGHT,
-    frameHeight,
-    1 / 6,
-    5 / 6,
-    DOOR_HEIGHT,
-    frameHeight,
-  );
+  if (!exactFrame) {
+    const frameMaterial = basicMaterial(wallTexture, false);
+    addFramePiece(frame, frameMaterial, -0.5, -DOOR_WIDTH / 2, 0, frameHeight, 0, 1 / 6, 0, frameHeight);
+    addFramePiece(frame, frameMaterial, DOOR_WIDTH / 2, 0.5, 0, frameHeight, 5 / 6, 1, 0, frameHeight);
+    addFramePiece(
+      frame,
+      frameMaterial,
+      -DOOR_WIDTH / 2,
+      DOOR_WIDTH / 2,
+      DOOR_HEIGHT,
+      frameHeight,
+      1 / 6,
+      5 / 6,
+      DOOR_HEIGHT,
+      frameHeight,
+    );
+  }
   group.add(frame);
 
   const portcullis = style === PORTCULLIS_STYLE;
@@ -1794,12 +1869,26 @@ function buildDoor(
   pivot.position.set(hinge.x, baseHeight, -hinge.y);
   pivot.rotation.y = closedAngle;
   pivot.name = `${objectName(object)} leaf`;
-  const portcullisParts = portcullis ? buildPortcullisLeaf() : undefined;
-  const leaf = portcullisParts?.leaf ?? new THREE.Mesh(
+  const portcullisParts = portcullis ? buildPortcullisLeaf(assets.palette) : undefined;
+  const exactLeaf = portcullis ? undefined : buildBuiltInModelGroup(
+    assets.builtInModels[style === SECRET_DOOR_STYLE ? 0x0f : 0x0e],
+    assets,
+    {
+      mappedTextureOverride: doorTexture ?? undefined,
+      mappedTextureTransparent: style !== SECRET_DOOR_STYLE,
+    },
+  );
+  if (exactLeaf) exactLeaf.position.x = DOOR_WIDTH / 2;
+  const leaf = portcullisParts?.leaf ?? exactLeaf ?? new THREE.Mesh(
     quadGeometry(0, DOOR_WIDTH, 0, DOOR_HEIGHT),
     basicMaterial(doorTexture!, style !== SECRET_DOOR_STYLE),
   );
-  const pickables = portcullisParts?.pickables ?? [leaf];
+  const pickables: THREE.Object3D[] = portcullisParts?.pickables ?? [];
+  if (!portcullisParts) {
+    leaf.traverse((node) => {
+      if (node instanceof THREE.Mesh) pickables.push(node);
+    });
+  }
   leaf.name = objectName(object);
   leaf.userData.object = object;
   pivot.add(leaf);

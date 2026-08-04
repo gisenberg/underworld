@@ -1,9 +1,12 @@
 import * as THREE from "three";
 import { expandIndexedPixels } from "./formats";
+import { sourcePaletteIndexTexture } from "./lighting";
 
 interface AnimatedTexture {
   texture: THREE.DataTexture;
   frames: Uint8Array[];
+  indexTexture?: THREE.DataTexture;
+  indexFrames?: Uint8Array[];
 }
 
 export function rotatePaletteRange(
@@ -29,6 +32,24 @@ export function rotatePaletteRange(
   return rotated;
 }
 
+export function rotatePaletteIndices(
+  indices: Uint8Array,
+  start: number,
+  length: number,
+  forward: boolean,
+): Uint8Array {
+  if (!Number.isInteger(start) || !Number.isInteger(length) || start < 0 || length < 2 || start + length > 256) {
+    throw new RangeError("Palette rotation range is invalid");
+  }
+  return indices.map((index) => {
+    if (index < start || index >= start + length) return index;
+    const offset = index - start;
+    return start + (forward
+      ? (offset + 1) % length
+      : (offset + length - 1) % length);
+  });
+}
+
 export class TextureAnimation {
   private readonly textures: AnimatedTexture[] = [];
   private elapsed = 0;
@@ -45,12 +66,21 @@ export class TextureAnimation {
     forward: boolean,
   ): void {
     const frames: Uint8Array[] = [];
+    const indexFrames: Uint8Array[] = [];
     let animatedPalette: Uint8Array = palette.slice();
+    let animatedIndices: Uint8Array = indices.slice();
     for (let frame = 0; frame < frameCount; frame += 1) {
       frames.push(expandIndexedPixels(indices, animatedPalette));
+      indexFrames.push(animatedIndices);
       animatedPalette = rotatePaletteRange(animatedPalette, paletteStart, frameCount, forward);
+      animatedIndices = rotatePaletteIndices(animatedIndices, paletteStart, frameCount, forward);
     }
-    this.textures.push({ texture, frames });
+    const indexTexture = sourcePaletteIndexTexture(texture);
+    this.textures.push({
+      texture,
+      frames,
+      ...(indexTexture ? { indexTexture, indexFrames } : {}),
+    });
   }
 
   update(deltaSeconds: number): void {
@@ -67,6 +97,10 @@ export class TextureAnimation {
     for (const animated of this.textures) {
       animated.texture.image.data = animated.frames[this.frame % animated.frames.length]!;
       animated.texture.needsUpdate = true;
+      if (animated.indexTexture && animated.indexFrames) {
+        animated.indexTexture.image.data = animated.indexFrames[this.frame % animated.indexFrames.length]!;
+        animated.indexTexture.needsUpdate = true;
+      }
     }
   }
 }
