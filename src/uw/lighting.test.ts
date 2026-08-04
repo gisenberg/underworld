@@ -220,7 +220,9 @@ describe("UW1 palette lighting", () => {
     expect(sourceTerrainIndexAndShade(150, 77, 14, 16)).toEqual({ index: 150, shade: 0 });
     expect(sourceTerrainIndexAndShade(150, 77, 14, 14)).toEqual({ index: 77, shade: 10 });
     expect(sourceTerrainIndexAndShade(150, 77, 3, 3)).toEqual({ index: 77, shade: 0 });
-    expect(sourceTerrainSurfaceShade(11, 6, 16, 0)).toBe(11);
+    // Floors now take the per-fragment camera shade like walls, a chosen
+    // smoothing departure from the source's per-tile LOS floor shade.
+    expect(sourceTerrainSurfaceShade(11, 6, 16, 0)).toBe(6);
     expect(sourceTerrainSurfaceShade(11, 6, 16, 2)).toBe(6);
     expect(sourceTerrainSurfaceShade(11, 6, 16, 0, true)).toBe(6);
     expect(sourceTerrainSurfaceShade(15, 10, 14, 0)).toBe(11);

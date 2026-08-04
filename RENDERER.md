@@ -186,7 +186,7 @@ Walls and ceilings use transformed vertex shade data and can interpolate or chan
 
 The current implementation preserves that distinction through `sourceTerrainSurfaceShade`:
 
-- A floor uses the tile shade when it is still rendered as a textured surface.
+- A floor took the tile shade when still textured, until the user chose the UnderworldGodot-style smoothing recorded under rejected approaches; floors now share the wall path below the cutoff.
 - A wall uses the source camera-shade function evaluated per fragment.
 - A ceiling does the same even though its source face identifier shares the horizontal-surface value.
 - At the source flat-fill cutoff, the representative texture index and adjusted shade are used.
@@ -324,7 +324,7 @@ The following experiments were tested and should not be repeated without new sou
 - Deciding the texture mapper per tile per frame from a depth ratio, as a theory of the texture-shearing complaint. Forcing perspective everywhere moved wall pixel churn only from 29.1 to 27.0 percent, so the mode switch is not the cause.
 - Explicitly truncating the final texel coordinate of that `size - 1` ramp, which compared slightly worse still.
 - Adding arbitrary UV offsets can improve one static screenshot while making motion continuity and other orientations worse.
-- Smoothing the floor shade field would hide native tile ownership and is not justified by the command stream.
+- Smoothing the floor shade field was long rejected as unjustified by the command stream, and then adopted deliberately at the user's request on 2026-08-04: floors now take the same per-fragment camera shade as walls, matching UnderworldGodot's terrain shader, because the authentic per-tile LOS floor shade reads as hard grid squares. The LOS tile shade still drives flat fill and reduced-texture selection. Restoring the per-tile floor shade is a one-line revert in the composite.
 - Deriving wall V from `(128 - floorHeight) / 32` so the texture repeats vertically. The decoded corner codes assign one complete texture per submitted wall polygon, and the repeat disagreed with the software path's unit-square mapping whenever the raster mode flipped.
 - Reconstructing the wall polygon per fragment (`sourceWallRasterUv`) to emulate the source scanline mapper. Its clipping and scanline walk disagreed with the hardware rasterization of the same triangles and appeared as shear within a face; it was removed together with the per-tile raster-mode flip.
 - Evaluating wall and ceiling shade per vertex and letting the triangles interpolate the quantized levels. The interpolation seam follows the quad diagonal and a whole face pops a band when one corner crosses a distance boundary; the shade function is applied per fragment instead.

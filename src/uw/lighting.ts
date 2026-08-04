@@ -226,10 +226,16 @@ export function sourceTerrainSurfaceShade(
   sourceFace: number,
   sourceCeiling = false,
 ): number {
+  void sourceFace;
+  void sourceCeiling;
   const tile = Math.max(0, Math.min(15, Math.trunc(tileShade)));
   const vertex = Math.max(0, Math.min(15, Math.trunc(vertexShade)));
   if (tile >= Math.max(0, Math.trunc(flatFillCutoff))) return Math.max(0, tile - 4);
-  return Math.trunc(sourceFace) === 0 && !sourceCeiling ? tile : vertex;
+  // The source gives floors the LOS tile shade, which reads as hard grid
+  // squares. Every textured surface now takes the per-fragment camera shade,
+  // a deliberate smoothing departure matching UnderworldGodot's terrain
+  // shader; the tile shade still selects flat fill above the cutoff.
+  return vertex;
 }
 
 export function parseTransferMappings(bytes: Uint8Array): Uint8Array {
@@ -892,11 +898,14 @@ export class PaletteLightingRenderer {
               vec2((lightProfile + 0.5) / 8.0, 0.5)
             ).r * 255.0 + 0.5);
             if (shadeLevel < flatFillCutoff) {
-              // Wall and ceiling commands carry transformed-vertex shades.
-              // Floor F32 commands retain the LOS workspace's tile shade.
-              if (terrainFace > 0.5) {
-                shadeLevel = floor(encodedSourceIndex.g * 255.0 + 0.5);
-              }
+              // The source gives floors one LOS workspace tile shade, which
+              // reads as hard grid squares crawling under the player. Like
+              // UnderworldGodot's terrain shader, floors now take the same
+              // per-fragment camera shade as walls and ceilings - a deliberate
+              // smoothing departure the user chose - so the light pool is
+              // continuous and floors meet walls at the same level. The tile
+              // shade still drives flat fill and reduced-texture selection.
+              shadeLevel = floor(encodedSourceIndex.g * 255.0 + 0.5);
             } else {
               // The source fallback fills with TR64[texture], remapped at shade - 4.
               sourceIndex = floor(encodedSourceIndex.a * 255.0 + 0.5);
