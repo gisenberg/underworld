@@ -72,6 +72,7 @@ export interface SourceFrameCapture {
    * under `nativeSaveStorageKey(slot)`, from where the frame oracle can load
    * the same state into the original executable.
    */
+  setLightProfile(profile: number): void;
   saveNative(slot: number): void;
   readFrame(): CapturedSourceFrame;
 }
@@ -1429,6 +1430,7 @@ async function start(): Promise<void> {
       setPose: (worldX, mapY, yaw, pitch = 0) => {
         player.setPose(worldX, mapY, yaw, pitch);
       },
+      setLightProfile: (profile) => { paletteLighting.setLightProfile(profile); },
       saveNative: (slot) => {
         // Reuses the ordinary save path, which also persists the DOS-format
         // archive under nativeSaveStorageKey. The frame oracle reads it from

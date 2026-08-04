@@ -164,7 +164,7 @@ describe("UW1 palette lighting", () => {
     expect(shader.fragmentShader).toContain(
       "vec2 range = sourceTerrainFixedPointUnits(size) / vec2(256.0, size);",
     );
-    expect(shader.fragmentShader).toContain("vec2 texel = min(floor(clamped * range), size - 1.0);");
+    expect(shader.fragmentShader).toContain("vec2 texel = mod(floor(unitUv * range), size);");
     expect(shader.fragmentShader).toContain("sourceTerrainWallShade = right.w");
     expect(shader.fragmentShader).toContain("201.890625");
     expect(shader.fragmentShader).toContain("-127.98828125");
@@ -234,8 +234,11 @@ describe("UW1 palette lighting", () => {
     expect(sourceTerrainTexelAddress(0.5, 64, "u")).toBe(31);
     expect(sourceTerrainTexelAddress(0.5, 32, "u")).toBe(15);
     expect(sourceTerrainTexelAddress(0.5, 32, "v")).toBe(15);
-    expect(sourceTerrainTexelAddress(-0.25, 64, "u")).toBe(0);
-    expect(sourceTerrainTexelAddress(1.25, 64, "u")).toBe(63);
+    // Wall geometry repeats vertically, so the address wraps instead of
+    // clamping: the first row of the next repeat is row zero again.
+    expect(sourceTerrainTexelAddress(1, 64, "v")).toBe(63);
+    expect(sourceTerrainTexelAddress(2, 64, "v")).toBe(63);
+    expect(sourceTerrainTexelAddress(1.5, 64, "v")).toBe(31);
   });
 
   it("gives every texel an equal share of the polygon", () => {

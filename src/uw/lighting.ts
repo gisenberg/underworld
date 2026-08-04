@@ -395,9 +395,12 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
     // size-minus-one ramp sampled at texel centres, which lands a texel late
     // across the middle of the surface.
     vec2 sourceTerrainSampleUv(vec2 unitUv, float size) {
-      vec2 clamped = clamp(unitUv, 0.0, 1.0);
       vec2 range = sourceTerrainFixedPointUnits(size) / vec2(256.0, size);
-      vec2 texel = min(floor(clamped * range), size - 1.0);
+      // Wall geometry carries a V coordinate of (128 - floorHeight) / 32, which
+      // reaches 4.0 on a full-height wall and repeats the texture that many
+      // times. Wrapping rather than clamping keeps every repeat intact while
+      // still addressing each one through the source ramp.
+      vec2 texel = mod(floor(unitUv * range), size);
       // The software rasterizer treats archive row zero as texture coordinate
       // zero. Three.js uploads these palette textures with flipY enabled, so
       // address the mirrored row to preserve the source row direction.
@@ -437,10 +440,12 @@ export function sourceTerrainTexelAddress(
   axis: "u" | "v" = "u",
 ): number {
   const dimension = Math.max(1, Math.trunc(size));
-  const clamped = Math.min(1, Math.max(0, value));
   const units = sourceTerrainFixedPointUnits(dimension);
   const range = axis === "u" ? units.u / 256 : units.v / dimension;
-  return Math.min(dimension - 1, Math.trunc(clamped * range));
+  // Wall geometry repeats its texture vertically, so the address wraps rather
+  // than clamping. Clamping collapsed every repeat past the first into the
+  // final texel row.
+  return ((Math.floor(value * range) % dimension) + dimension) % dimension;
 }
 
 /**
