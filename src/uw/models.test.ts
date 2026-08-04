@@ -39,6 +39,20 @@ describe("original UW.EXE built-in models", () => {
     });
     expect(models[0x02]!.triangles.filter((triangle) => triangle.faceKind === "palette")).toHaveLength(4);
     expect(models[0x02]!.triangles.filter((triangle) => triangle.faceKind === "tmap")).toHaveLength(4);
+    expect(models[0x0c]).toMatchObject({
+      extents: [0.5, 0.8125, 0.015625],
+      origin: [0.0625, 0.015625, 0.40625],
+    });
+    expect(models[0x0c]!.triangles).toHaveLength(56);
+    expect(models[0x0c]!.triangles.every((triangle) => (
+      triangle.faceKind === "palette" && triangle.colorIndex === 0x68
+    ))).toBe(true);
+    expect(models[0x0c]!.triangles.some((triangle) => (
+      triangle.vertices.some((vertex) => vertex.variableCeiling)
+    ))).toBe(true);
+    expect(new Set(models[0x0c]!.triangles.flatMap((triangle) => (
+      triangle.vertices.map((vertex) => vertex.shadeDark)
+    )))).toEqual(new Set([0, 7]));
     expect(models[0x0a]!.triangles.filter((triangle) => triangle.faceKind === "texture")).toHaveLength(8);
     for (const modelIndex of [0x10, 0x11, 0x12, 0x14]) {
       expect(models[modelIndex]!.triangles.filter((triangle) => triangle.faceKind === "texture")).toHaveLength(2);

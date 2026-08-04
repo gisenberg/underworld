@@ -5,6 +5,7 @@ export interface ModelVertex {
   u: number;
   v: number;
   variableCeiling?: boolean;
+  shadeDark?: number;
 }
 
 export interface ModelTriangle {
@@ -89,7 +90,20 @@ function cloneVertex(position: ModelVertex, u = 0, v = 0): ModelVertex {
     u,
     v,
     ...(position.variableCeiling ? { variableCeiling: true } : {}),
+    ...(position.shadeDark === undefined ? {} : { shadeDark: position.shadeDark }),
   };
+}
+
+function cloneFaceVertex(
+  position: ModelVertex,
+  gouraudShading: boolean,
+  flatShade: number,
+  u = 0,
+  v = 0,
+): ModelVertex {
+  const vertex = cloneVertex(position, u, v);
+  vertex.shadeDark = gouraudShading ? position.shadeDark ?? 0 : flatShade;
+  return vertex;
 }
 
 function addPolygon(
@@ -131,6 +145,8 @@ function parseNode(
 ): void {
   if (recursionDepth > 64) throw new Error(`Built-in model ${modelIndex} exceeds the node recursion limit`);
   let color = initialColor;
+  let flatShade = 0;
+  let gouraudShading = false;
   let commandCount = 0;
 
   while (true) {
@@ -195,20 +211,34 @@ function parseNode(
     } else if (command === 0x007e) {
       const count = reader.word();
       const polygon: ModelVertex[] = [];
-      for (let index = 0; index < count; index += 1) polygon.push(cloneVertex(requireVertex(vertices, reader.vertexNumber())));
+      for (let index = 0; index < count; index += 1) {
+        polygon.push(cloneFaceVertex(requireVertex(vertices, reader.vertexNumber()), gouraudShading, flatShade));
+      }
       addPolygon(triangles, polygon, color, "palette");
     } else if (command === 0x00a8 || command === 0x00b4 || command === 0x00ce) {
       const textureNumber = command === 0x00a8 ? reader.word() : undefined;
       const count = reader.word();
       const polygon: ModelVertex[] = [];
       for (let index = 0; index < count; index += 1) {
-        polygon.push(cloneVertex(requireVertex(vertices, reader.vertexNumber()), reader.textureCoordinate(), reader.textureCoordinate()));
+        polygon.push(cloneFaceVertex(
+          requireVertex(vertices, reader.vertexNumber()),
+          gouraudShading,
+          flatShade,
+          reader.textureCoordinate(),
+          reader.textureCoordinate(),
+        ));
       }
       addPolygon(triangles, polygon, color, command === 0x00a8 ? "texture" : "tmap", textureNumber);
     } else if (command === 0x00a0) {
       const textureNumber = reader.word();
       const coordinates = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
-      const polygon = coordinates.map(([u, v]) => cloneVertex(requireVertex(vertices, reader.byte()), u, v));
+      const polygon = coordinates.map(([u, v]) => cloneFaceVertex(
+        requireVertex(vertices, reader.byte()),
+        gouraudShading,
+        flatShade,
+        u,
+        v,
+      ));
       addPolygon(triangles, polygon, color, "texture", textureNumber);
     } else if (command === 0x0006 || command === 0x000c || command === 0x000e || command === 0x0010) {
       if (command === 0x0006) { reader.fixed(); reader.fixed(); }
@@ -227,23 +257,35 @@ function parseNode(
       reader.vertexNumber();
     } else if (command === 0x00bc) {
       color = paletteIndex(modelIndex, reader.word());
-      reader.word();
+      flatShade = reader.word();
+      gouraudShading = false;
     } else if (command === 0x00be) {
       color = paletteIndex(modelIndex, reader.word());
       color = paletteIndex(modelIndex, reader.word());
     } else if (command === 0x00d4) {
       const count = reader.word();
       color = paletteIndex(modelIndex, reader.word());
-      for (let index = 0; index < count; index += 1) { reader.vertexNumber(); reader.byte(); }
+      for (let index = 0; index < count; index += 1) {
+        requireVertex(vertices, reader.vertexNumber()).shadeDark = reader.byte();
+      }
       if ((count & 1) !== 0) reader.byte();
-    } else if (command === 0x00d6 || command === 0x0040) {
-      // Shading mode only.
+    } else if (command === 0x00d6) {
+      gouraudShading = true;
+    } else if (command === 0x0040) {
+      gouraudShading = false;
+    } else if (command === 0x0048) {
+      // Portcullis face-shading control with one vertex reference.
+      reader.vertexNumber();
     } else if (command === 0x0016) {
       reader.vertexNumber();
       color = paletteIndex(modelIndex, reader.word());
       reader.word();
     } else if (command === 0x0012) {
-      reader.word();
+      const relative = reader.word();
+      const returnPosition = reader.position;
+      reader.seek(returnPosition + relative);
+      parseNode(reader, modelIndex, vertices, triangles, modelState, color, recursionDepth + 1);
+      reader.seek(returnPosition);
     } else {
       throw new Error(`Unsupported UW1 model command 0x${command.toString(16).padStart(4, "0")} in model ${modelIndex}`);
     }

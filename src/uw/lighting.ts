@@ -487,6 +487,8 @@ export class PaletteLightingRenderer {
               shadeProfiles,
               vec2((distanceBand + 0.5) / 16.0, (lightProfile + 0.5) / 8.0)
             ).r * 255.0 + 0.5);
+          float modelDark = floor(encodedSourceIndex.g * 255.0 + 0.5);
+          shadeLevel = min(15.0, shadeLevel + modelDark);
           vec2 mappingUv = vec2((sourceIndex + 0.5) / 256.0, (shadeLevel + 0.5) / 16.0);
           float mappedIndex = floor((monochrome
             ? texture2D(monochromeMappings, mappingUv)
@@ -699,6 +701,7 @@ export class PaletteLightingRenderer {
   } {
     const sourceWithMap = source as THREE.Material & { map?: THREE.Texture | null };
     const mapped = sourceWithMap.map !== undefined && sourceWithMap.map !== null;
+    const vertexShaded = source.userData.sourcePaletteVertexShade === true;
     const indexMap = { value: mapped ? sourcePaletteIndexTexture(sourceWithMap.map!) ?? null : null };
     const paletteIndex = { value: Number(source.userData.sourcePaletteIndex ?? 0) };
     const valid = {
@@ -720,11 +723,23 @@ export class PaletteLightingRenderer {
       shader.uniforms.sourcePaletteIndex = paletteIndex;
       shader.uniforms.sourcePaletteIndexValid = valid;
       shader.uniforms.sourceTransferMask = maskTransfer;
+      if (vertexShaded) {
+        shader.vertexShader = `
+          attribute float sourcePaletteShade;
+          varying float sourcePaletteShadeValue;
+          ${shader.vertexShader}
+        `;
+        shader.vertexShader = shader.vertexShader.replace(
+          "#include <begin_vertex>",
+          "#include <begin_vertex>\nsourcePaletteShadeValue = sourcePaletteShade;",
+        );
+      }
       shader.fragmentShader = `
         uniform sampler2D sourcePaletteIndexMap;
         uniform float sourcePaletteIndex;
         uniform float sourcePaletteIndexValid;
         uniform bool sourceTransferMask;
+        ${vertexShaded ? "varying float sourcePaletteShadeValue;" : ""}
         ${shader.fragmentShader}
       `;
       const indexExpression = mapped
@@ -738,12 +753,19 @@ export class PaletteLightingRenderer {
             gl_FragColor = vec4(0.0);
           } else {
             if (sourceTransferMask && exactSourcePaletteIndex >= 251.0) discard;
-            gl_FragColor = vec4(exactSourcePaletteIndex / 255.0, 0.0, 1.0, 1.0);
+            gl_FragColor = vec4(
+              exactSourcePaletteIndex / 255.0,
+              ${vertexShaded ? "floor(sourcePaletteShadeValue + 0.5) / 255.0" : "0.0"},
+              1.0,
+              1.0
+            );
           }
         `,
       );
     };
-    material.customProgramCacheKey = () => `source-palette-index-v1:${mapped ? "mapped" : "flat"}`;
+    material.customProgramCacheKey = () => (
+      `source-palette-index-v2:${mapped ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}`
+    );
     material.needsUpdate = true;
     return { material, indexMap, paletteIndex, valid, maskTransfer };
   }

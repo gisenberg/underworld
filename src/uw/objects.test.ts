@@ -162,14 +162,17 @@ describe("category-specific world objects", () => {
 
   it("renders portcullis bars with model 0x0c's exact palette index", () => {
     let tested = false;
+    const builtInModels = parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE")));
     for (let levelIndex = 0; levelIndex < 9 && !tested; levelIndex += 1) {
       const level = parseLevel(archive, levelIndex);
       const portcullis = level.objects.find((object) => (
         object.itemId >= 0x140 && object.itemId <= 0x14f && (object.itemId & 7) === 6
       ));
       if (!portcullis) continue;
-      const world = new WorldObjects(level, assets);
+      const world = new WorldObjects(level, { ...assets, builtInModels });
       const indices: number[] = [];
+      const shades = new Set<number>();
+      let triangleCount = 0;
       for (const root of world.group.children.filter((child) => child.userData.object === portcullis)) {
         root.traverse((node) => {
           if (!(node instanceof THREE.Mesh)) return;
@@ -177,11 +180,20 @@ describe("category-specific world objects", () => {
           for (const material of materials) {
             if (Number.isInteger(material.userData.sourcePaletteIndex)) {
               indices.push(material.userData.sourcePaletteIndex as number);
+              if (material.userData.sourcePaletteIndex === 0x68) {
+                triangleCount += (node.geometry.getAttribute("position")?.count ?? 0) / 3;
+                const shadeAttribute = node.geometry.getAttribute("sourcePaletteShade");
+                for (let index = 0; index < (shadeAttribute?.count ?? 0); index += 1) {
+                  shades.add(shadeAttribute!.getX(index));
+                }
+              }
             }
           }
         });
       }
       expect(indices).toContain(0x68);
+      expect(triangleCount).toBe(56);
+      expect(shades).toEqual(new Set([0, 7]));
       tested = true;
     }
     expect(tested).toBe(true);

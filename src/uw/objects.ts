@@ -1677,13 +1677,22 @@ function buildBuiltInModelGroup(
     mapped: boolean;
     positions: number[];
     uvs: number[];
+    shades: number[];
+    vertexShaded: boolean;
   }>();
   for (const triangle of model.triangles) {
     const mapped = triangle.faceKind !== "palette";
     const key = mapped ? `mapped:${triangle.textureNumber ?? -1}` : `palette:${triangle.colorIndex}`;
     let bucket = buckets.get(key);
     if (!bucket) {
-      bucket = { colorIndex: triangle.colorIndex, mapped, positions: [], uvs: [] };
+      bucket = {
+        colorIndex: triangle.colorIndex,
+        mapped,
+        positions: [],
+        uvs: [],
+        shades: [],
+        vertexShaded: false,
+      };
       buckets.set(key, bucket);
     }
     for (const vertex of triangle.vertices) {
@@ -1697,6 +1706,9 @@ function buildBuiltInModelGroup(
         -(vertex.y - model.origin[1]),
       );
       bucket.uvs.push(vertex.u, vertex.v);
+      const shade = vertex.shadeDark ?? 0;
+      bucket.shades.push(shade);
+      if (shade !== 0) bucket.vertexShaded = true;
     }
   }
 
@@ -1705,6 +1717,9 @@ function buildBuiltInModelGroup(
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(bucket.positions, 3));
     if (bucket.mapped) geometry.setAttribute("uv", new THREE.Float32BufferAttribute(bucket.uvs, 2));
+    if (bucket.vertexShaded) {
+      geometry.setAttribute("sourcePaletteShade", new THREE.Float32BufferAttribute(bucket.shades, 1));
+    }
     geometry.computeBoundingSphere();
     const texture = bucket.mapped
       ? options.mappedTextureOverride ?? (
@@ -1717,8 +1732,9 @@ function buildBuiltInModelGroup(
         color: sourcePaletteColour(assets.palette, bucket.colorIndex),
         fog: true,
         side: THREE.DoubleSide,
-      });
+    });
     if (!texture) material.userData.sourcePaletteIndex = bucket.colorIndex;
+    if (bucket.vertexShaded) material.userData.sourcePaletteVertexShade = true;
     modelGroup.add(new THREE.Mesh(geometry, material));
   }
   return modelGroup;
@@ -1781,9 +1797,8 @@ function addFramePiece(
   frame.add(new THREE.Mesh(quadGeometry(x0, x1, y0, y1, u0, u1, v0, v1), material));
 }
 
-function buildPortcullisLeaf(palette: Uint8Array): { leaf: THREE.Group; pickables: THREE.Mesh[] } {
+function buildPortcullisFallback(palette: Uint8Array): THREE.Group {
   const leaf = new THREE.Group();
-  const pickables: THREE.Mesh[] = [];
   const paletteIndex = 0x68;
   const material = new THREE.MeshBasicMaterial({ color: sourcePaletteColour(palette, paletteIndex), fog: true });
   material.userData.sourcePaletteIndex = paletteIndex;
@@ -1793,16 +1808,14 @@ function buildPortcullisLeaf(palette: Uint8Array): { leaf: THREE.Group; pickable
     const bar = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, DOOR_HEIGHT, 6), material);
     bar.position.set(x, DOOR_HEIGHT / 2, 0);
     leaf.add(bar);
-    pickables.push(bar);
   }
   for (const y of [DOOR_HEIGHT / 8, 3 * DOOR_HEIGHT / 8, 5 * DOOR_HEIGHT / 8, 7 * DOOR_HEIGHT / 8]) {
     const bar = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, DOOR_WIDTH, 6), material);
     bar.position.set(0, y, 0);
     bar.rotation.z = Math.PI / 2;
     leaf.add(bar);
-    pickables.push(bar);
   }
-  return { leaf, pickables };
+  return leaf;
 }
 
 function buildDoor(
@@ -1869,26 +1882,27 @@ function buildDoor(
   pivot.position.set(hinge.x, baseHeight, -hinge.y);
   pivot.rotation.y = closedAngle;
   pivot.name = `${objectName(object)} leaf`;
-  const portcullisParts = portcullis ? buildPortcullisLeaf(assets.palette) : undefined;
-  const exactLeaf = portcullis ? undefined : buildBuiltInModelGroup(
-    assets.builtInModels[style === SECRET_DOOR_STYLE ? 0x0f : 0x0e],
+  const exactLeaf = buildBuiltInModelGroup(
+    assets.builtInModels[portcullis ? 0x0c : style === SECRET_DOOR_STYLE ? 0x0f : 0x0e],
     assets,
-    {
-      mappedTextureOverride: doorTexture ?? undefined,
-      mappedTextureTransparent: style !== SECRET_DOOR_STYLE,
-    },
+    portcullis
+      ? { variableCeilingHeight: DOOR_HEIGHT }
+      : {
+          mappedTextureOverride: doorTexture ?? undefined,
+          mappedTextureTransparent: style !== SECRET_DOOR_STYLE,
+        },
   );
-  if (exactLeaf) exactLeaf.position.x = DOOR_WIDTH / 2;
-  const leaf = portcullisParts?.leaf ?? exactLeaf ?? new THREE.Mesh(
-    quadGeometry(0, DOOR_WIDTH, 0, DOOR_HEIGHT),
-    basicMaterial(doorTexture!, style !== SECRET_DOOR_STYLE),
-  );
-  const pickables: THREE.Object3D[] = portcullisParts?.pickables ?? [];
-  if (!portcullisParts) {
-    leaf.traverse((node) => {
-      if (node instanceof THREE.Mesh) pickables.push(node);
-    });
-  }
+  if (exactLeaf && !portcullis) exactLeaf.position.x = DOOR_WIDTH / 2;
+  const leaf = exactLeaf ?? (portcullis
+    ? buildPortcullisFallback(assets.palette)
+    : new THREE.Mesh(
+        quadGeometry(0, DOOR_WIDTH, 0, DOOR_HEIGHT),
+        basicMaterial(doorTexture!, style !== SECRET_DOOR_STYLE),
+      ));
+  const pickables: THREE.Object3D[] = [];
+  leaf.traverse((node) => {
+    if (node instanceof THREE.Mesh) pickables.push(node);
+  });
   leaf.name = objectName(object);
   leaf.userData.object = object;
   pivot.add(leaf);
