@@ -1171,6 +1171,12 @@ describe("category-specific world objects", () => {
     expect(door.owner).toBe(0);
     expect(door.enchanted).toBe(true);
     expect(world.canOccupy(22.5, 5.5, floorHeight, 0.2)).toBe(true);
+    // The source player radius is 2/8 of a tile and the doorway opening is
+    // half a tile, so an open doorway must admit a source-radius mover even
+    // slightly off centre. The removed frame-segment colliders sealed every
+    // doorway against exactly this probe.
+    expect(world.canOccupy(22.5, 5.45, floorHeight, 0.25)).toBe(true);
+    expect(world.canOccupy(22.5, 5.55, floorHeight, 0.25)).toBe(true);
 
     expect(world.useObject(door)).toBe(true);
     const openDoorZ = door.z;

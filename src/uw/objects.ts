@@ -139,7 +139,6 @@ interface DoorRuntime {
   pivot: THREE.Group;
   leaf: THREE.Object3D;
   pickables: THREE.Object3D[];
-  frameSegments: MapSegment[];
   hinge: MapPoint;
   closedAngle: number;
   openingSign: number;
@@ -1980,19 +1979,11 @@ function buildDoor(
   if (portcullis) leaf.position.y = openInitially * PORTCULLIS_LIFT;
   else pivot.rotation.y = closedAngle + openInitially * openingSign * DOOR_OPEN_ANGLE;
 
-  const leftEdge = along(frameCenter, closedAngle, -0.5);
-  const leftOpening = along(frameCenter, closedAngle, -DOOR_WIDTH / 2);
-  const rightOpening = along(frameCenter, closedAngle, DOOR_WIDTH / 2);
-  const rightEdge = along(frameCenter, closedAngle, 0.5);
   return {
     object,
     pivot,
     leaf,
     pickables,
-    frameSegments: [
-      { start: leftEdge, end: leftOpening },
-      { start: rightOpening, end: rightEdge },
-    ],
     hinge,
     closedAngle,
     openingSign,
@@ -4057,17 +4048,13 @@ export class WorldObjects {
     const playerHeight = (this.assets.objectProperties?.[0x7f]?.height ?? 0x17) * HEIGHT_SCALE;
     for (const door of this.doors) {
       if (baseHeight >= door.floorHeight + DOOR_HEIGHT || baseHeight + playerHeight <= door.floorHeight) continue;
-      if (door.portcullis) {
-        if (door.openness >= 0.8) continue;
-        const segment = {
-          start: along(door.hinge, door.closedAngle, -DOOR_WIDTH / 2),
-          end: along(door.hinge, door.closedAngle, DOOR_WIDTH / 2),
-        };
-        if (pointSegmentDistance(point, segment) < radius + 0.02) return door;
-        continue;
-      }
-      const angle = door.closedAngle + door.openness * door.openingSign * DOOR_OPEN_ANGLE;
-      const segment = { start: door.hinge, end: along(door.hinge, angle, DOOR_WIDTH) };
+      if (door.openness >= 0.8) continue;
+      const segment = door.portcullis
+        ? {
+            start: along(door.hinge, door.closedAngle, -DOOR_WIDTH / 2),
+            end: along(door.hinge, door.closedAngle, DOOR_WIDTH / 2),
+          }
+        : { start: door.hinge, end: along(door.hinge, door.closedAngle, DOOR_WIDTH) };
       if (pointSegmentDistance(point, segment) < radius + 0.02) return door;
     }
     return undefined;
@@ -5284,23 +5271,19 @@ export class WorldObjects {
     const moverHeight = moverHeightRaw * HEIGHT_SCALE;
     for (const door of this.doors) {
       if (baseHeight >= door.floorHeight + DOOR_HEIGHT || baseHeight + moverHeight <= door.floorHeight) continue;
-      for (const frameSegment of door.frameSegments) {
-        if (pointSegmentDistance(point, frameSegment) < radius + 0.02) return false;
-      }
-
-      if (door.portcullis) {
-        if (door.openness >= 0.8) continue;
-        const center = door.hinge;
-        const segment = {
-          start: along(center, door.closedAngle, -DOOR_WIDTH / 2),
-          end: along(center, door.closedAngle, DOOR_WIDTH / 2),
-        };
-        if (pointSegmentDistance(point, segment) < radius + 0.02) return false;
-      } else {
-        const angle = door.closedAngle + door.openness * door.openingSign * DOOR_OPEN_ANGLE;
-        const segment = { start: door.hinge, end: along(door.hinge, angle, DOOR_WIDTH) };
-        if (pointSegmentDistance(point, segment) < radius + 0.02) return false;
-      }
+      // The source marks a doorway passable once its door finishes opening.
+      // The frame sides carry no collision: tile collision already constrains
+      // a source-radius mover to the opening, and the frame segments this
+      // check used to test sealed every doorway, because the opening's half
+      // width equals the source player radius exactly.
+      if (door.openness >= 0.8) continue;
+      const segment = door.portcullis
+        ? {
+            start: along(door.hinge, door.closedAngle, -DOOR_WIDTH / 2),
+            end: along(door.hinge, door.closedAngle, DOOR_WIDTH / 2),
+          }
+        : { start: door.hinge, end: along(door.hinge, door.closedAngle, DOOR_WIDTH) };
+      if (pointSegmentDistance(point, segment) < radius + 0.02) return false;
     }
     const moverBottomRaw = baseHeight / HEIGHT_SCALE;
     const moverTopRaw = moverBottomRaw + moverHeightRaw;
@@ -5381,21 +5364,14 @@ export class WorldObjects {
     );
     for (const door of this.doors) {
       if (baseHeight >= door.floorHeight + DOOR_HEIGHT || baseHeight + moverHeight <= door.floorHeight) continue;
-      for (const frameSegment of door.frameSegments) {
-        if (pointSegmentDistance(point, frameSegment) < radius + 0.02) return segmentYaw(frameSegment);
-      }
-      if (door.portcullis) {
-        if (door.openness >= 0.8) continue;
-        const segment = {
-          start: along(door.hinge, door.closedAngle, -DOOR_WIDTH / 2),
-          end: along(door.hinge, door.closedAngle, DOOR_WIDTH / 2),
-        };
-        if (pointSegmentDistance(point, segment) < radius + 0.02) return segmentYaw(segment);
-      } else {
-        const angle = door.closedAngle + door.openness * door.openingSign * DOOR_OPEN_ANGLE;
-        const segment = { start: door.hinge, end: along(door.hinge, angle, DOOR_WIDTH) };
-        if (pointSegmentDistance(point, segment) < radius + 0.02) return segmentYaw(segment);
-      }
+      if (door.openness >= 0.8) continue;
+      const segment = door.portcullis
+        ? {
+            start: along(door.hinge, door.closedAngle, -DOOR_WIDTH / 2),
+            end: along(door.hinge, door.closedAngle, DOOR_WIDTH / 2),
+          }
+        : { start: door.hinge, end: along(door.hinge, door.closedAngle, DOOR_WIDTH) };
+      if (pointSegmentDistance(point, segment) < radius + 0.02) return segmentYaw(segment);
     }
     return undefined;
   }
