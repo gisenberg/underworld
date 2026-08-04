@@ -71,6 +71,11 @@ Suggestions: press the button while the pointer is still moving, try DOSBox-X's 
 
 Everything below is repository-owned and needs no external assets beyond `original/UW`, which `npm run assets` extracts from the tracked ISO.
 
+### Report a location
+
+Pressing the backquote/tilde key in the running game copies a JSON diagnostic to the clipboard: level index, player and camera position, yaw, pitch, and the active light profile.
+A report containing that line can be reproduced exactly with the capture tooling below.
+
 ### Watch the game
 
 `npm run motion` builds the site, drives a headless browser through documented poses and motion sequences at the brightest light profile, and writes point-upscaled stills plus animated GIFs into `motion-capture/`.

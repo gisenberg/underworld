@@ -1082,6 +1082,32 @@ async function start(): Promise<void> {
     if (event.code === "F9") interaction.useTrackingSkill();
     if (event.code === "F10") interaction.makeCamp();
     if (["F1", "F7", "F8", "F9", "F10"].includes(event.code)) event.preventDefault();
+    if (event.code === "Backquote") {
+      // Diagnostic hotkey: copies the exact camera and lighting state so a
+      // rendering report can be reproduced without guessing at the location.
+      event.preventDefault();
+      const diagnostic = JSON.stringify({
+        level: currentRuntime.assets.level.index,
+        worldX: Number(view.dataset.worldX),
+        mapY: Number(view.dataset.mapY),
+        height: Number(view.dataset.height),
+        viewWorldX: Number(view.dataset.viewWorldX),
+        viewMapY: Number(view.dataset.viewMapY),
+        viewHeight: Number(view.dataset.viewHeight),
+        yaw: Number(view.dataset.viewYaw),
+        pitch: Number(view.dataset.viewPitch),
+        lightProfile: Number(view.dataset.lightProfile ?? 0),
+        monochrome: view.dataset.monochrome === "true",
+        terrain: view.dataset.terrain ?? "",
+      });
+      navigator.clipboard.writeText(diagnostic).then(
+        () => postBitmapMessage(message, "Diagnostic copied to clipboard."),
+        // Clipboard access can be denied outside a secure context, so fall
+        // back to showing the payload for manual copying.
+        () => postBitmapMessage(message, diagnostic),
+      );
+      return;
+    }
     const mode = modeKeys[event.code];
     if (mode) {
       event.preventDefault();
