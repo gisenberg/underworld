@@ -10,6 +10,17 @@ const sourceUrl = `https://archive.org/download/origin-ultima-underworld-i-ii/${
 const expectedSha1 = "ff9951d82857f8897071f8f3311403e04c11fb6c";
 const downloadAttempts = 6;
 
+// DOS installer files the engine never reads; excluding them keeps the
+// published site free of executables it does not use.
+const unusedFiles = [
+  "INSTALL.DAT",
+  "INSTALL.OLB",
+  "LHA.DOC",
+  "LHA.EXE",
+  "UINSTALL.EXE",
+  "UWSOUND.EXE",
+];
+
 async function sha1(path) {
   const hash = createHash("sha1");
   await pipeline(createReadStream(path), hash);
@@ -53,7 +64,8 @@ if (actualSha1 !== expectedSha1) {
 
 if (!existsSync("original/UW/DATA/LEV.ARK")) {
   mkdirSync("original", { recursive: true });
-  const extraction = spawnSync("7z", ["x", "-ooriginal", isoName, "UW/*"], {
+  const exclusions = unusedFiles.map((name) => `-x!UW/${name}`);
+  const extraction = spawnSync("7z", ["x", "-ooriginal", isoName, "UW/*", ...exclusions], {
     stdio: "inherit",
   });
   if (extraction.error) {
