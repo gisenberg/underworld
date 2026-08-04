@@ -1,4 +1,5 @@
 import type { LevelObject } from "./formats";
+import { sourceRandomModulo } from "./rng";
 import {
   ArmourCategory,
   type CommonObjectProperty,
@@ -54,6 +55,12 @@ export type InventoryResult =
   | "too-heavy"
   | "does-not-fit";
 
+export interface InventoryObjectRegistry {
+  allocate(): number;
+  register(object: LevelObject): void;
+  release?(object: LevelObject): void;
+}
+
 export interface EquipmentDamageResult {
   object: LevelObject;
   originalItemId: number;
@@ -73,6 +80,10 @@ export interface InventorySnapshot {
 
 function isContainer(object: LevelObject): boolean {
   return object.itemId >= CONTAINER_FIRST && object.itemId <= CONTAINER_LAST;
+}
+
+function isHiddenContainerRecord(object: LevelObject): boolean {
+  return object.itemId === 0x10f || object.itemId === 0x120;
 }
 
 function isKey(object: LevelObject): boolean {
@@ -131,6 +142,7 @@ export class PlayerInventory {
   readonly backpack: Array<LevelObject | undefined> = new Array(TOP_LEVEL_SLOT_COUNT);
   readonly equipment = emptyEquipment();
   private readonly contents = new Map<LevelObject, LevelObject[]>();
+  private readonly hiddenContents = new Map<LevelObject, LevelObject[]>();
   private readonly containerStack: LevelObject[] = [];
   private held: LevelObject | undefined;
   private slotStart = 0;
@@ -140,6 +152,7 @@ export class PlayerInventory {
     private readonly objectProperties: ObjectProperties,
     readonly strength = 20,
     private readonly combinationRules: readonly ItemCombinationRule[] = [],
+    private readonly objectRegistry?: InventoryObjectRegistry,
   ) {}
 
   get hand(): LevelObject | undefined {
@@ -173,13 +186,56 @@ export class PlayerInventory {
     return protection;
   }
 
+  armourToughness(bodyPart: number): number {
+    const slots = [["chest"], ["hands"], ["legs", "feet"], ["head"]][bodyPart & 3] as
+      | readonly EquipmentSlot[]
+      | undefined;
+    let toughness = 0;
+    for (const slot of slots ?? []) {
+      const object = this.equipment[slot];
+      if (!object || object.itemId < ARMOUR_FIRST || object.itemId > ARMOUR_LAST) continue;
+      toughness += this.objectProperties.armour[object.itemId - ARMOUR_FIRST]?.protection ?? 0;
+    }
+    return toughness;
+  }
+
   registerContainer(container: LevelObject, items: readonly LevelObject[]): void {
     if (!isContainer(container) || this.contents.has(container)) return;
-    this.contents.set(container, [...items]);
+    this.contents.set(container, items.filter((object) => !isHiddenContainerRecord(object)));
+    this.hiddenContents.set(container, items.filter(isHiddenContainerRecord));
+    this.syncSourceLinks();
   }
 
   containerItems(container: LevelObject): readonly LevelObject[] {
     return this.contents.get(container) ?? [];
+  }
+
+  unregisterEmptyContainer(container: LevelObject): boolean {
+    const children = this.contents.get(container);
+    const hidden = this.hiddenContents.get(container);
+    if ((children && children.length > 0) || (hidden && hidden.length > 0)) return false;
+    this.contents.delete(container);
+    this.hiddenContents.delete(container);
+    for (let index = this.containerStack.length - 1; index >= 0; index -= 1) {
+      if (this.containerStack[index] === container) this.containerStack.splice(index, 1);
+    }
+    this.slotStart = 0;
+    this.syncSourceLinks();
+    return true;
+  }
+
+  objectTreeSome(
+    root: LevelObject,
+    predicate: (object: LevelObject) => boolean,
+  ): boolean {
+    const visited = new Set<LevelObject>();
+    const visit = (object: LevelObject): boolean => {
+      if (visited.has(object)) return false;
+      visited.add(object);
+      if (predicate(object)) return true;
+      return (this.contents.get(object) ?? []).some(visit);
+    };
+    return visit(root);
   }
 
   open(container: LevelObject, initialItems: readonly LevelObject[] = []): InventoryResult {
@@ -203,7 +259,9 @@ export class PlayerInventory {
   }
 
   closeWorldContainers(): void {
-    while (this.containerStack[0]?.tileX !== -1) this.containerStack.shift();
+    while (this.containerStack.length > 0 && this.containerStack[0]!.tileX !== -1) {
+      this.containerStack.shift();
+    }
     this.slotStart = 0;
   }
 
@@ -231,12 +289,15 @@ export class PlayerInventory {
       return "too-heavy";
     }
     this.held = object;
+    this.syncSourceLinks();
     return "picked-up";
   }
 
   takeHand(): LevelObject | undefined {
     const object = this.held;
     this.held = undefined;
+    if (object) object.next = 0;
+    this.syncSourceLinks();
     return object;
   }
 
@@ -253,6 +314,7 @@ export class PlayerInventory {
       if (this.openContainer) this.currentContainerItems().splice(actualIndex, 1);
       else this.backpack[actualIndex] = undefined;
       this.clampScroll();
+      this.syncSourceLinks();
       return "picked-up";
     }
 
@@ -262,10 +324,15 @@ export class PlayerInventory {
     if (target && canMerge(target, this.held)) {
       target.specialLink = inventoryObjectQuantity(target) + inventoryObjectQuantity(this.held);
       target.quantityFlag = true;
+      this.objectRegistry?.release?.(this.held);
       this.held = undefined;
+      this.syncSourceLinks();
       return "merged";
     }
-    if (target && this.tryCombine(target)) return "combined";
+    if (target && this.tryCombine(target)) {
+      this.syncSourceLinks();
+      return "combined";
+    }
 
     if (parent) {
       const items = this.currentContainerItems();
@@ -276,6 +343,7 @@ export class PlayerInventory {
       this.backpack[actualIndex] = this.held;
     }
     this.held = target;
+    this.syncSourceLinks();
     return target ? "swapped" : "placed";
   }
 
@@ -285,18 +353,25 @@ export class PlayerInventory {
       if (!target) return "empty";
       this.equipment[slot] = undefined;
       this.held = target;
+      this.syncSourceLinks();
       return "picked-up";
     }
     if (!this.itemFitsEquipment(this.held, slot)) return "does-not-fit";
     if (target && canMerge(target, this.held)) {
       target.specialLink = inventoryObjectQuantity(target) + inventoryObjectQuantity(this.held);
       target.quantityFlag = true;
+      this.objectRegistry?.release?.(this.held);
       this.held = undefined;
+      this.syncSourceLinks();
       return "merged";
     }
-    if (target && this.tryCombine(target)) return "combined";
+    if (target && this.tryCombine(target)) {
+      this.syncSourceLinks();
+      return "combined";
+    }
     this.equipment[slot] = this.held;
     this.held = target;
+    this.syncSourceLinks();
     return target ? "swapped" : "placed";
   }
 
@@ -310,11 +385,14 @@ export class PlayerInventory {
     if (mergeTarget) {
       mergeTarget.specialLink = inventoryObjectQuantity(mergeTarget) + inventoryObjectQuantity(this.held);
       mergeTarget.quantityFlag = true;
+      this.objectRegistry?.release?.(this.held);
       this.held = undefined;
+      this.syncSourceLinks();
       return "merged";
     }
     items.push(this.held);
     this.held = undefined;
+    this.syncSourceLinks();
     return "placed";
   }
 
@@ -326,6 +404,7 @@ export class PlayerInventory {
     if (emptyIndex < 0) return "does-not-fit";
     this.backpack[emptyIndex] = this.held;
     this.held = undefined;
+    this.syncSourceLinks();
     return "placed";
   }
 
@@ -342,6 +421,7 @@ export class PlayerInventory {
     if (quantity < 1 || available <= 1) return "empty";
     object.specialLink = available - quantity;
     this.held = this.cloneStack(object, quantity);
+    this.syncSourceLinks();
     return "picked-up";
   }
 
@@ -356,6 +436,7 @@ export class PlayerInventory {
     }
     object.specialLink = available - quantity;
     this.held = split;
+    this.syncSourceLinks();
     return "picked-up";
   }
 
@@ -366,6 +447,7 @@ export class PlayerInventory {
       if (!object || visited.has(object)) return;
       visited.add(object);
       result.push(object);
+      for (const child of this.hiddenContents.get(object) ?? []) add(child);
       for (const child of this.contents.get(object) ?? []) add(child);
     };
     for (const object of this.backpack) add(object);
@@ -374,7 +456,20 @@ export class PlayerInventory {
     return result;
   }
 
+  syncSourceLinks(): void {
+    const objects = this.allObjects();
+    for (const object of objects) object.next = 0;
+    for (const [container, children] of this.contents) {
+      const chain = [...(this.hiddenContents.get(container) ?? []), ...children];
+      container.specialLink = chain[0]?.listIndex ?? 0;
+      for (let index = 0; index < chain.length; index += 1) {
+        chain[index]!.next = chain[index + 1]?.listIndex ?? 0;
+      }
+    }
+  }
+
   snapshot(): InventorySnapshot {
+    this.syncSourceLinks();
     const objects = this.allObjects();
     const ids = new Map(objects.map((object, index) => [object, index]));
     const equipment: Partial<Record<EquipmentSlot, number>> = {};
@@ -386,10 +481,16 @@ export class PlayerInventory {
     for (const [container, children] of this.contents) {
       const containerId = ids.get(container);
       if (containerId === undefined) continue;
-      contents.push([containerId, children.map((child) => ids.get(child)!).filter((id) => id !== undefined)]);
+      const chain = [...(this.hiddenContents.get(container) ?? []), ...children];
+      contents.push([containerId, chain.map((child) => ids.get(child)!).filter((id) => id !== undefined)]);
     }
     return {
-      objects: objects.map((object) => ({ ...object, mobile: object.mobile ? { ...object.mobile } : undefined })),
+      objects: objects.map((object) => ({
+        ...object,
+        mobile: object.mobile ? { ...object.mobile } : undefined,
+        sourceSpell: object.sourceSpell ? { ...object.sourceSpell } : undefined,
+        sourceDamageTrap: object.sourceDamageTrap ? { ...object.sourceDamageTrap } : undefined,
+      })),
       backpack: this.backpack.map((object) => object ? ids.get(object)! : null),
       equipment,
       held: this.held ? ids.get(this.held)! : null,
@@ -400,10 +501,14 @@ export class PlayerInventory {
   }
 
   restore(snapshot: InventorySnapshot): void {
+    for (const object of this.allObjects()) this.objectRegistry?.release?.(object);
     const objects = snapshot.objects.map((object) => ({
       ...object,
       mobile: object.mobile ? { ...object.mobile } : undefined,
+      sourceSpell: object.sourceSpell ? { ...object.sourceSpell } : undefined,
+      sourceDamageTrap: object.sourceDamageTrap ? { ...object.sourceDamageTrap } : undefined,
     }));
+    for (const object of objects) this.objectRegistry?.register(object);
     this.backpack.fill(undefined);
     for (let index = 0; index < this.backpack.length; index += 1) {
       const id = snapshot.backpack[index];
@@ -415,15 +520,20 @@ export class PlayerInventory {
       if (id !== undefined) this.equipment[slot] = objects[id];
     }
     this.contents.clear();
+    this.hiddenContents.clear();
     for (const [containerId, childIds] of snapshot.contents) {
       const container = objects[containerId];
-      if (container) this.contents.set(container, childIds.map((id) => objects[id]).filter((object) => object !== undefined));
+      if (!container) continue;
+      const children = childIds.map((id) => objects[id]).filter((object) => object !== undefined);
+      this.contents.set(container, children.filter((object) => !isHiddenContainerRecord(object)));
+      this.hiddenContents.set(container, children.filter(isHiddenContainerRecord));
     }
     this.containerStack.splice(0, this.containerStack.length, ...snapshot.openContainers
       .map((id) => objects[id]).filter((object) => object !== undefined));
     this.held = snapshot.held === null ? undefined : objects[snapshot.held];
     this.slotStart = Math.max(0, snapshot.scrollOffset);
     this.clampScroll();
+    this.syncSourceLinks();
     const minimumListIndex = objects.reduce((minimum, object) => Math.min(minimum, object.listIndex), 0);
     PlayerInventory.nextSyntheticObjectIndex = Math.min(PlayerInventory.nextSyntheticObjectIndex, minimumListIndex - 1);
   }
@@ -440,6 +550,8 @@ export class PlayerInventory {
     if (mergeTarget) {
       mergeTarget.specialLink = inventoryObjectQuantity(mergeTarget) + inventoryObjectQuantity(object);
       mergeTarget.quantityFlag = true;
+      this.objectRegistry?.release?.(object);
+      this.syncSourceLinks();
       return "merged";
     }
     const slot = this.backpack.findIndex((candidate) => candidate === undefined);
@@ -448,22 +560,29 @@ export class PlayerInventory {
     object.tileY = -1;
     object.next = 0;
     this.backpack[slot] = object;
+    this.syncSourceLinks();
     return "placed";
   }
 
   removeObject(object: LevelObject): boolean {
     if (this.held === object) {
       this.held = undefined;
+      object.next = 0;
+      this.syncSourceLinks();
       return true;
     }
     const backpackIndex = this.backpack.indexOf(object);
     if (backpackIndex >= 0) {
       this.backpack[backpackIndex] = undefined;
+      object.next = 0;
+      this.syncSourceLinks();
       return true;
     }
     for (const slot of EQUIPMENT_SLOTS) {
       if (this.equipment[slot] === object) {
         this.equipment[slot] = undefined;
+        object.next = 0;
+        this.syncSourceLinks();
         return true;
       }
     }
@@ -472,10 +591,56 @@ export class PlayerInventory {
       if (index >= 0) {
         items.splice(index, 1);
         this.clampScroll();
+        object.next = 0;
+        this.syncSourceLinks();
+        return true;
+      }
+    }
+    for (const items of this.hiddenContents.values()) {
+      const index = items.indexOf(object);
+      if (index >= 0) {
+        items.splice(index, 1);
+        object.next = 0;
+        this.syncSourceLinks();
         return true;
       }
     }
     return false;
+  }
+
+  splitPlayerTransferQuantity(object: LevelObject, quantity: number): boolean {
+    const available = inventoryObjectQuantity(object);
+    if (quantity <= 0 || quantity >= available || available <= 1) return false;
+    const remainder = this.cloneStack(object, available - quantity);
+    let replaced = false;
+    if (this.held === object) {
+      this.held = remainder;
+      replaced = true;
+    }
+    const backpackIndex = this.backpack.indexOf(object);
+    if (backpackIndex >= 0) {
+      this.backpack[backpackIndex] = remainder;
+      replaced = true;
+    }
+    for (const slot of EQUIPMENT_SLOTS) {
+      if (this.equipment[slot] !== object) continue;
+      this.equipment[slot] = remainder;
+      replaced = true;
+    }
+    for (const items of [...this.contents.values(), ...this.hiddenContents.values()]) {
+      const index = items.indexOf(object);
+      if (index < 0) continue;
+      items[index] = remainder;
+      replaced = true;
+    }
+    if (!replaced) {
+      this.objectRegistry?.release?.(remainder);
+      return false;
+    }
+    object.specialLink = quantity;
+    object.next = 0;
+    this.syncSourceLinks();
+    return true;
   }
 
   damageWeapon(equipmentDamage: number, random = Math.random): EquipmentDamageResult | undefined {
@@ -489,7 +654,7 @@ export class PlayerInventory {
     if (!object || [0x0a].includes(object.itemId)) return undefined;
     const durability = this.objectProperties.meleeWeapons[object.itemId]?.durability ?? 31;
     if (durability > 30) return undefined;
-    const damage = Math.max(0, Math.floor(random() * (equipmentDamage + 1)) - durability);
+    const damage = Math.max(0, sourceRandomModulo(random, equipmentDamage + 1) - durability);
     return this.applyEquipmentDamage(slot, object, damage);
   }
 
@@ -499,7 +664,7 @@ export class PlayerInventory {
       return object && object.itemId >= 0x20 && object.itemId < 0x40;
     });
     if (candidates.length === 0) return undefined;
-    const slot = candidates[Math.min(candidates.length - 1, Math.floor(random() * candidates.length))]!;
+    const slot = candidates[Math.min(candidates.length - 1, sourceRandomModulo(random, candidates.length))]!;
     const object = this.equipment[slot]!;
     if ([0x2f, 0x30, 0x31, 0x32, 0x37].includes(object.itemId)) return undefined;
     const durability = this.objectProperties.armour[object.itemId - 0x20]?.durability ?? 31;
@@ -513,30 +678,9 @@ export class PlayerInventory {
       object.specialLink = quantity - 1;
       return true;
     }
-    if (this.held === object) {
-      this.held = undefined;
-      return true;
-    }
-    const backpackIndex = this.backpack.indexOf(object);
-    if (backpackIndex >= 0) {
-      this.backpack[backpackIndex] = undefined;
-      return true;
-    }
-    for (const slot of EQUIPMENT_SLOTS) {
-      if (this.equipment[slot] === object) {
-        this.equipment[slot] = undefined;
-        return true;
-      }
-    }
-    for (const items of this.contents.values()) {
-      const index = items.indexOf(object);
-      if (index >= 0) {
-        items.splice(index, 1);
-        this.clampScroll();
-        return true;
-      }
-    }
-    return false;
+    if (!this.removeObject(object)) return false;
+    this.objectRegistry?.release?.(object);
+    return true;
   }
 
   get inventoryWeightTenths(): number {
@@ -626,15 +770,17 @@ export class PlayerInventory {
   }
 
   private cloneStack(object: LevelObject, quantity: number): LevelObject {
-    return {
+    const clone = {
       ...object,
-      listIndex: PlayerInventory.nextSyntheticObjectIndex--,
+      listIndex: this.objectRegistry?.allocate() ?? PlayerInventory.nextSyntheticObjectIndex--,
       tileX: -1,
       tileY: -1,
       next: 0,
       specialLink: quantity,
       quantityFlag: true,
     };
+    this.objectRegistry?.register(clone);
+    return clone;
   }
 
   private applyEquipmentDamage(
@@ -667,7 +813,10 @@ export class PlayerInventory {
       }
       if (mask === 1 || mask === 3) target.itemId = rule.resultItemId;
       if (mask === 2) this.held.itemId = rule.resultItemId;
-      if (mask === 3) this.held = undefined;
+      if (mask === 3) {
+        this.objectRegistry?.release?.(this.held);
+        this.held = undefined;
+      }
       return mask !== 0;
     }
     return false;

@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { sourceRandomModulo } from "./rng";
 
 export interface ShadeProfile {
   shading: number;
@@ -13,7 +14,27 @@ export interface ShadeProfile {
 export interface PaletteLightingData {
   mappings: Uint8Array;
   monochromeMappings: Uint8Array;
+  transferMappings: Uint8Array;
   profiles: ShadeProfile[];
+}
+
+const XFER_TABLE_COUNT = 6;
+
+export function parseTransferMappings(bytes: Uint8Array): Uint8Array {
+  if (bytes.byteLength !== XFER_TABLE_COUNT * 256) {
+    throw new Error(`XFER.DAT has ${bytes.byteLength} bytes instead of 1536`);
+  }
+  return bytes.slice();
+}
+
+export function sourceTransferColourIndex(
+  mappings: Uint8Array,
+  overlayIndex: number,
+  underlyingIndex: number,
+): number {
+  const table = (overlayIndex & 0xff) - 0xfb;
+  if (table < 0 || table >= 5) return overlayIndex & 0xff;
+  return mappings[table * 256 + (underlyingIndex & 0xff)] ?? (underlyingIndex & 0xff);
 }
 
 function signed16(bytes: Uint8Array, offset: number): number {
@@ -34,6 +55,17 @@ export function vanillaSquareRoot(value: number): number {
   return estimate;
 }
 
+export function sourceTileDistanceBand(
+  cameraWorldX: number,
+  cameraWorldZ: number,
+  sampleWorldX: number,
+  sampleWorldZ: number,
+): number {
+  const deltaX = Math.floor(sampleWorldX) - Math.floor(cameraWorldX);
+  const deltaZ = Math.floor(sampleWorldZ) - Math.floor(cameraWorldZ);
+  return Math.min(15, vanillaSquareRoot(deltaX * deltaX + deltaZ * deltaZ));
+}
+
 export function shadeLevels(profile: Omit<ShadeProfile, "levels">): Uint8Array {
   const levels = new Uint8Array(16);
   for (let distance = 0; distance < levels.length; distance += 1) {
@@ -52,6 +84,7 @@ export function parsePaletteLighting(
   lightBytes: Uint8Array,
   shadesBytes: Uint8Array,
   monochromeBytes: Uint8Array = lightBytes,
+  transferBytes: Uint8Array = new Uint8Array(XFER_TABLE_COUNT * 256),
 ): PaletteLightingData {
   if (lightBytes.byteLength !== 16 * 256) {
     throw new Error(`LIGHT.DAT has ${lightBytes.byteLength} bytes instead of 4096`);
@@ -75,7 +108,12 @@ export function parsePaletteLighting(
     };
     profiles.push({ ...base, levels: shadeLevels(base) });
   }
-  return { mappings: lightBytes.slice(), monochromeMappings: monochromeBytes.slice(), profiles };
+  return {
+    mappings: lightBytes.slice(),
+    monochromeMappings: monochromeBytes.slice(),
+    transferMappings: parseTransferMappings(transferBytes),
+    profiles,
+  };
 }
 
 function srgbToLinear(value: number): number {
@@ -132,18 +170,37 @@ function createColourIndexLookup(palette: Uint8Array): THREE.DataTexture {
 
 export class PaletteLightingRenderer {
   private readonly target: THREE.WebGLRenderTarget;
+  private readonly underTarget: THREE.WebGLRenderTarget;
   private readonly postScene = new THREE.Scene();
   private readonly postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly material: THREE.ShaderMaterial;
+  private readonly transferColours: ReadonlyArray<readonly [number, number, number]>;
+  private readonly transferMaskedTextures = new WeakMap<THREE.Texture, THREE.Texture | null>();
   private lightProfile = 0;
+  private hallucinating = false;
+  private nextHallucinationPalette = 0;
+  private flashUntil = 0;
 
   constructor(
     private readonly renderer: THREE.WebGLRenderer,
     width: number,
     height: number,
-    palette: Uint8Array,
+    palettes: readonly Uint8Array[],
     lighting: PaletteLightingData,
+    private readonly random: () => number = Math.random,
   ) {
+    if (palettes.length === 0 || palettes.some((palette) => palette.byteLength !== 256 * 4)) {
+      throw new Error("Palette lighting requires at least one complete 256-colour palette");
+    }
+    const palette = palettes[0]!;
+    // seg003_1D83 subtracts 0xFB and selects that 256-byte XFER.DAT row.
+    // The sixth file row is loaded by the executable but cannot be selected by
+    // an 8-bit source pixel, so only the five reserved indices are masked here.
+    this.transferColours = [0xfb, 0xfc, 0xfd, 0xfe, 0xff].map((index) => [
+      palette[index * 4]!,
+      palette[index * 4 + 1]!,
+      palette[index * 4 + 2]!,
+    ] as const);
     const depthTexture = new THREE.DepthTexture(width, height, THREE.UnsignedIntType);
     depthTexture.format = THREE.DepthFormat;
     this.target = new THREE.WebGLRenderTarget(width, height, {
@@ -156,8 +213,21 @@ export class PaletteLightingRenderer {
       stencilBuffer: false,
     });
     this.target.texture.colorSpace = THREE.SRGBColorSpace;
+    this.underTarget = new THREE.WebGLRenderTarget(width, height, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.underTarget.texture.colorSpace = THREE.SRGBColorSpace;
 
-    const paletteTexture = dataTexture(palette, 256, 1, THREE.RGBAFormat);
+    const palettePixels = new Uint8Array(palettes.length * 256 * 4);
+    for (let index = 0; index < palettes.length; index += 1) {
+      palettePixels.set(palettes[index]!, index * 256 * 4);
+    }
+    const paletteTexture = dataTexture(palettePixels, 256, palettes.length, THREE.RGBAFormat);
     paletteTexture.colorSpace = THREE.SRGBColorSpace;
     const profilePixels = new Uint8Array(8 * 16);
     for (let profile = 0; profile < 8; profile += 1) {
@@ -167,15 +237,21 @@ export class PaletteLightingRenderer {
     this.material = new THREE.ShaderMaterial({
       uniforms: {
         sourceTexture: { value: this.target.texture },
+        underTexture: { value: this.underTarget.texture },
         sourceDepth: { value: depthTexture },
         colourIndices: { value: createColourIndexLookup(palette) },
         palette: { value: paletteTexture },
+        paletteIndex: { value: 0 },
+        paletteCount: { value: palettes.length },
         lightMappings: { value: dataTexture(lighting.mappings, 256, 16, THREE.RedFormat) },
         monochromeMappings: { value: dataTexture(lighting.monochromeMappings, 256, 16, THREE.RedFormat) },
+        transferMappings: { value: dataTexture(lighting.transferMappings, 256, XFER_TABLE_COUNT, THREE.RedFormat) },
         shadeProfiles: { value: dataTexture(profilePixels, 16, 8, THREE.RedFormat) },
         lightProfile: { value: this.lightProfile },
         monochrome: { value: false },
+        flashColourIndex: { value: -1 },
         projectionInverse: { value: new THREE.Matrix4() },
+        viewInverse: { value: new THREE.Matrix4() },
       },
       vertexShader: `
         varying vec2 screenUv;
@@ -187,29 +263,72 @@ export class PaletteLightingRenderer {
       fragmentShader: `
         varying vec2 screenUv;
         uniform sampler2D sourceTexture;
+        uniform sampler2D underTexture;
         uniform sampler2D sourceDepth;
         uniform sampler2D colourIndices;
         uniform sampler2D palette;
+        uniform float paletteIndex;
+        uniform float paletteCount;
         uniform sampler2D lightMappings;
         uniform sampler2D monochromeMappings;
+        uniform sampler2D transferMappings;
         uniform sampler2D shadeProfiles;
         uniform float lightProfile;
         uniform bool monochrome;
+        uniform float flashColourIndex;
         uniform mat4 projectionInverse;
+        uniform mat4 viewInverse;
 
-        void main() {
-          vec3 source = texture2D(sourceTexture, screenUv).rgb;
+        float sourceSquareRoot(float value) {
+          if (value <= 0.0) return 0.0;
+          float estimate = value < 256.0 ? 4.0 : value < 65536.0 ? 64.0 : 1024.0;
+          for (int iteration = 0; iteration < 5; iteration++) {
+            estimate = floor((estimate + floor(value / estimate)) / 2.0);
+          }
+          return estimate;
+        }
+
+        float sourcePaletteIndex(vec3 source) {
           vec3 quantized = floor(source * 63.0 + 0.5);
           float flatIndex = quantized.r + quantized.g * 64.0 + quantized.b * 4096.0;
           vec2 lookupUv = (vec2(mod(flatIndex, 512.0), floor(flatIndex / 512.0)) + 0.5) / 512.0;
-          float sourceIndex = floor(texture2D(colourIndices, lookupUv).r * 255.0 + 0.5);
+          return floor(texture2D(colourIndices, lookupUv).r * 255.0 + 0.5);
+        }
+
+        void main() {
+          if (flashColourIndex >= 0.0) {
+            gl_FragColor = texture2D(palette, vec2(
+              (flashColourIndex + 0.5) / 256.0,
+              0.5 / paletteCount
+            ));
+            #include <colorspace_fragment>
+            return;
+          }
+          vec3 source = texture2D(sourceTexture, screenUv).rgb;
+          float sourceIndex = sourcePaletteIndex(source);
+          if (sourceIndex >= 251.0) {
+            float underlyingIndex = sourcePaletteIndex(texture2D(underTexture, screenUv).rgb);
+            float table = sourceIndex - 251.0;
+            sourceIndex = floor(texture2D(transferMappings, vec2(
+              (underlyingIndex + 0.5) / 256.0,
+              (table + 0.5) / 6.0
+            )).r * 255.0 + 0.5);
+          }
 
           float depth = texture2D(sourceDepth, screenUv).r;
           float distanceBand = 15.0;
           if (depth < 1.0) {
             vec4 viewPosition = projectionInverse * vec4(screenUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
             viewPosition /= viewPosition.w;
-            distanceBand = min(15.0, floor(length(viewPosition.xyz) + 0.5));
+            vec4 worldPosition = viewInverse * viewPosition;
+            vec2 cameraPosition = viewInverse[3].xz;
+            vec2 surfacePosition = worldPosition.xz;
+            vec3 surfaceNormal = normalize(cross(dFdx(worldPosition.xyz), dFdy(worldPosition.xyz)));
+            float wallSurface = step(0.5, length(surfaceNormal.xz));
+            float towardCamera = sign(dot(surfaceNormal, viewInverse[3].xyz - worldPosition.xyz));
+            surfacePosition += surfaceNormal.xz * towardCamera * 0.02 * wallSurface;
+            vec2 tileDelta = floor(surfacePosition) - floor(cameraPosition);
+            distanceBand = min(15.0, sourceSquareRoot(dot(tileDelta, tileDelta)));
           }
           float shadeLevel = floor(texture2D(
             shadeProfiles,
@@ -219,7 +338,11 @@ export class PaletteLightingRenderer {
           float mappedIndex = floor((monochrome
             ? texture2D(monochromeMappings, mappingUv)
             : texture2D(lightMappings, mappingUv)).r * 255.0 + 0.5);
-          gl_FragColor = texture2D(palette, vec2((mappedIndex + 0.5) / 256.0, 0.5));
+          gl_FragColor = texture2D(palette, vec2(
+            (mappedIndex + 0.5) / 256.0,
+            (paletteIndex + 0.5) / paletteCount
+          ));
+          #include <colorspace_fragment>
         }
       `,
       depthTest: false,
@@ -237,8 +360,95 @@ export class PaletteLightingRenderer {
     this.material.uniforms.monochrome!.value = active;
   }
 
+  setHallucination(active: boolean): void {
+    this.hallucinating = active;
+    this.nextHallucinationPalette = 0;
+    if (!active) this.material.uniforms.paletteIndex!.value = 0;
+  }
+
+  flashColour(colourIndex: number, durationSeconds: number): void {
+    this.material.uniforms.flashColourIndex!.value = Math.max(0, Math.min(255, Math.trunc(colourIndex)));
+    this.flashUntil = performance.now() + Math.max(0, durationSeconds) * 1000;
+  }
+
+  private transferMaskedTexture(texture: THREE.Texture): THREE.Texture | undefined {
+    const cached = this.transferMaskedTextures.get(texture);
+    if (cached !== undefined) return cached ?? undefined;
+    const image = texture.image as {
+      data?: Uint8Array | Uint8ClampedArray;
+      width?: number;
+      height?: number;
+      [key: string]: unknown;
+    };
+    const source = image?.data;
+    if (!source || source.byteLength % 4 !== 0) {
+      this.transferMaskedTextures.set(texture, null);
+      return undefined;
+    }
+    let masked: Uint8Array | undefined;
+    for (let offset = 0; offset < source.byteLength; offset += 4) {
+      if (!this.transferColours.some((colour) =>
+        source[offset] === colour[0] &&
+        source[offset + 1] === colour[1] &&
+        source[offset + 2] === colour[2]
+      )) continue;
+      masked ??= Uint8Array.from(source);
+      masked[offset + 3] = 0;
+    }
+    if (!masked) {
+      this.transferMaskedTextures.set(texture, null);
+      return undefined;
+    }
+    const result = texture.clone();
+    result.image = { ...image, data: masked };
+    result.needsUpdate = true;
+    this.transferMaskedTextures.set(texture, result);
+    return result;
+  }
+
+  private maskTransferPixels(scene: THREE.Scene): Array<{
+    material: THREE.Material & { map: THREE.Texture | null };
+    map: THREE.Texture;
+  }> {
+    const swaps: Array<{
+      material: THREE.Material & { map: THREE.Texture | null };
+      map: THREE.Texture;
+    }> = [];
+    const visited = new Set<THREE.Material>();
+    scene.traverse((node) => {
+      if (!(node instanceof THREE.Mesh || node instanceof THREE.Sprite)) return;
+      const materials = Array.isArray(node.material) ? node.material : [node.material];
+      for (const sourceMaterial of materials) {
+        if (visited.has(sourceMaterial) || !("map" in sourceMaterial)) continue;
+        visited.add(sourceMaterial);
+        const material = sourceMaterial as THREE.Material & { map: THREE.Texture | null };
+        const map = material.map;
+        if (!map) continue;
+        const masked = this.transferMaskedTexture(map);
+        if (!masked) continue;
+        swaps.push({ material, map });
+        material.map = masked;
+      }
+    });
+    return swaps;
+  }
+
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    if (this.flashUntil > 0 && performance.now() >= this.flashUntil) {
+      this.flashUntil = 0;
+      this.material.uniforms.flashColourIndex!.value = -1;
+    }
+    if (this.hallucinating && performance.now() >= this.nextHallucinationPalette) {
+      const count = this.material.uniforms.paletteCount!.value as number;
+      this.material.uniforms.paletteIndex!.value = sourceRandomModulo(this.random, count);
+      this.nextHallucinationPalette = performance.now() + 1000;
+    }
     this.material.uniforms.projectionInverse!.value.copy(camera.projectionMatrixInverse);
+    this.material.uniforms.viewInverse!.value.copy(camera.matrixWorld);
+    const swaps = this.maskTransferPixels(scene);
+    this.renderer.setRenderTarget(this.underTarget);
+    this.renderer.render(scene, camera);
+    for (const swap of swaps) swap.material.map = swap.map;
     this.renderer.setRenderTarget(this.target);
     this.renderer.render(scene, camera);
     this.renderer.setRenderTarget(null);

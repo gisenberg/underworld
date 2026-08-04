@@ -1,14 +1,21 @@
 import type { Level, LevelObject } from "./formats";
+import { sourceRandomModulo } from "./rng";
 
-const LOCK_ITEM_ID = 0x10f;
 
 export interface CommonObjectProperty {
   height: number;
   radius: number;
   mass: number;
+  stackable: number;
   monetaryValue: number;
   qualityClass: number;
   qualityType: number;
+  renderType: number;
+  cullingPriority: number;
+  projectileCullingPriority: number;
+  damageScaleFlags: number;
+  isCollisionSurface: boolean;
+  noCollision: boolean;
   canHaveOwner: boolean;
   canBeLookedAt: boolean;
   canBePickedUp: boolean;
@@ -23,6 +30,22 @@ export enum ArmourCategory {
   Boots = 5,
   Hat = 8,
   Ring = 9,
+}
+
+export function sourceScaledDamage(
+  damage: number,
+  scaleFlags: number,
+  damageType: number,
+  random: () => number = Math.random,
+): number {
+  let remainingType = damageType & 0xff;
+  if ((scaleFlags & remainingType) === 0) return damage;
+  if ((remainingType & 3) !== 0) {
+    const roll = Math.min(2, sourceRandomModulo(random, 3));
+    if (roll < (scaleFlags & 3)) return 0;
+    remainingType &= 0xfc;
+  }
+  return (scaleFlags & remainingType) !== 0 ? 0 : damage;
 }
 
 export interface ArmourProperty {
@@ -45,31 +68,65 @@ export interface MeleeWeaponProperty {
 export interface RangedWeaponProperty {
   ammunitionItemId: number | undefined;
   damage: number;
-  durability: number;
+  motionType: number;
+}
+
+export interface RangedProjectileProperty {
+  damage: number;
+  motionType: number;
+  damageType: number;
 }
 
 export interface CritterProperty {
   level: number;
-  unknownArmour: readonly number[];
+  conversationLevel: number;
+  tradeAppraisal: number;
+  tradeThreshold: number;
+  tradePatience: number;
+  toughness: readonly number[];
   vitality: number;
   strength: number;
   dexterity: number;
   intelligence: number;
-  remainsItemId: number | undefined;
-  bloodType: number;
+  fluidItemId: number | undefined;
+  corpseItemId: number | undefined;
+  deathSound: number;
+  bleedType: number;
   generalTypeStringIndex: number;
-  passiveness: number;
+  damagesWeaponOnCriticalMiss: boolean;
+  summonExcluded: boolean;
+  passive: boolean;
+  swimmer: boolean;
+  flier: boolean;
+  alternateMovementSpeed: number;
   defense: number;
   movementSpeed: number;
   poisonDamage: number;
   category: number;
-  equipmentDamage: number;
+  defenderImpactSoundClass: number;
+  attackerImpactSoundClass: number;
+  travelRange: number;
+  morale: number;
+  stealthQuietness: number;
+  stealthVisibility: number;
+  noiseDetectionRange: number;
+  sightDetectionRange: number;
+  animationChangeProbability: number;
+  awarenessCheckProbability: number;
+  baseHitChance: number;
   attackChanceToHit: readonly number[];
   attackDamage: readonly number[];
   attackProbability: readonly number[];
-  lootItemIds: readonly number[];
+  weaponLootItemIds: readonly number[];
+  otherLoot: readonly { itemId: number; probability: number }[];
+  foodLoot: { itemId: number; probability: number };
+  valuableLootProbability: number;
+  valuableLootMultiple: number;
   experience: number;
   spells: readonly number[];
+  spellPower: number;
+  caster: boolean;
+  doorOpenSkill: number;
 }
 
 export interface ContainerProperty {
@@ -87,14 +144,22 @@ export interface FoodProperty {
   nutrition: number;
 }
 
+export interface AnimationObjectProperty {
+  type: number;
+  startFrame: number;
+  frameCount: number;
+}
+
 export interface ObjectProperties {
   meleeWeapons: MeleeWeaponProperty[];
   rangedWeapons: RangedWeaponProperty[];
+  rangedProjectiles: RangedProjectileProperty[];
   armour: ArmourProperty[];
   critters: CritterProperty[];
   containers: ContainerProperty[];
   lightSources: LightSourceProperty[];
   food: FoodProperty[];
+  animations: AnimationObjectProperty[];
 }
 
 export interface ItemCombinationRule {
@@ -248,15 +313,29 @@ export function parseCommonObjectProperties(bytes: Uint8Array): CommonObjectProp
       height: bytes[offset]!,
       radius: massAndRadius & 7,
       mass: massAndRadius >> 4,
+      stackable: (flags >> 6) & 0x03,
       monetaryValue: uint16(bytes, offset + 4),
       qualityClass: (bytes[offset + 6]! >> 2) & 3,
       qualityType: bytes[offset + 10]! & 0x0f,
+      renderType: bytes[offset + 9]! & 0x03,
+      cullingPriority: (bytes[offset + 9]! >> 2) & 0x0f,
+      projectileCullingPriority: (bytes[offset + 7]! >> 1) & 0x0f,
+      damageScaleFlags: uint16(bytes, offset + 8),
+      isCollisionSurface: (flags & 0x02) !== 0,
+      noCollision: (flags & 0x04) !== 0,
       canHaveOwner: (bytes[offset + 7]! & 0x80) !== 0,
       canBeLookedAt: (bytes[offset + 10]! & 0x10) !== 0,
       canBePickedUp: (flags & 0x20) !== 0,
       isContainer: (flags & 0x80) !== 0,
     };
   });
+}
+
+export function isSourceUndead(
+  properties: readonly CommonObjectProperty[],
+  itemId: number,
+): boolean {
+  return ((properties[itemId]?.damageScaleFlags ?? 0) & 0x80) !== 0;
 }
 
 function signedByte(value: number): number {
@@ -270,6 +349,8 @@ export function parseObjectProperties(bytes: Uint8Array): ObjectProperties {
   const rangedOffset = 0x9a;
   const rangedCount = 8;
   const rangedRecordSize = 3;
+  const projectileOffset = 0x82;
+  const projectileCount = 8;
   const armourOffset = 0xb2;
   const armourCount = 32;
   const armourRecordSize = 4;
@@ -284,13 +365,18 @@ export function parseObjectProperties(bytes: Uint8Array): ObjectProperties {
   const lightRecordSize = 2;
   const foodOffset = 0xd82;
   const foodCount = 16;
+  const animationOffset = 0xda2;
+  const animationCount = 16;
+  const animationRecordSize = 4;
   ensureRange(bytes, meleeOffset, meleeCount * meleeRecordSize, "OBJECTS.DAT melee table");
   ensureRange(bytes, rangedOffset, rangedCount * rangedRecordSize, "OBJECTS.DAT ranged table");
+  ensureRange(bytes, projectileOffset, projectileCount * rangedRecordSize, "OBJECTS.DAT projectile table");
   ensureRange(bytes, armourOffset, armourCount * armourRecordSize, "OBJECTS.DAT armour table");
   ensureRange(bytes, critterOffset, critterCount * critterRecordSize, "OBJECTS.DAT critter table");
   ensureRange(bytes, containerOffset, containerCount * containerRecordSize, "OBJECTS.DAT container table");
   ensureRange(bytes, lightOffset, lightCount * lightRecordSize, "OBJECTS.DAT light source table");
   ensureRange(bytes, foodOffset, foodCount, "OBJECTS.DAT food table");
+  ensureRange(bytes, animationOffset, animationCount * animationRecordSize, "OBJECTS.DAT animation table");
 
   const meleeWeapons = Array.from({ length: meleeCount }, (_, index): MeleeWeaponProperty => {
     const offset = meleeOffset + index * meleeRecordSize;
@@ -311,9 +397,20 @@ export function parseObjectProperties(bytes: Uint8Array): ObjectProperties {
     return {
       ammunitionItemId: ammunitionIndex === 0xff ? undefined : 0x10 + ammunitionIndex,
       damage: bytes[offset]!,
-      durability: bytes[offset + 1]!,
+      motionType: bytes[offset + 1]!,
     };
   });
+  const rangedProjectiles = Array.from(
+    { length: projectileCount },
+    (_, index): RangedProjectileProperty => {
+      const offset = projectileOffset + index * rangedRecordSize;
+      return {
+        damage: bytes[offset]!,
+        motionType: bytes[offset + 1]!,
+        damageType: bytes[offset + 2]!,
+      };
+    },
+  );
   const armour = Array.from({ length: armourCount }, (_, index): ArmourProperty => {
     const offset = armourOffset + index * armourRecordSize;
     return {
@@ -324,39 +421,68 @@ export function parseObjectProperties(bytes: Uint8Array): ObjectProperties {
   });
   const critters = Array.from({ length: critterCount }, (_, index): CritterProperty => {
     const offset = critterOffset + index * critterRecordSize;
-    const remainsAndBlood = bytes[offset + 8]!;
-    const remainsCode = remainsAndBlood >> 4;
+    const deathAndFluids = bytes[offset + 8]!;
+    const creatureFlags = bytes[offset + 10]!;
+    const fluidCode = (deathAndFluids >> 5) & 0x07;
+    const corpseCode = (creatureFlags >> 2) & 0x07;
     const firstLoot = bytes[offset + 0x20]!;
     const secondLoot = bytes[offset + 0x21]!;
-    const thirdLoot = uint16(bytes, offset + 0x22);
-    const fourthLoot = uint16(bytes, offset + 0x24);
+    const otherLoot = [uint16(bytes, offset + 0x22), uint16(bytes, offset + 0x24)];
+    const valuableLoot = bytes[offset + 0x26]!;
+    const foodLoot = bytes[offset + 0x27]!;
     return {
       level: bytes[offset]!,
-      unknownArmour: Array.from(bytes.slice(offset + 1, offset + 4)),
+      conversationLevel: bytes[offset + 0x0d]! & 0x0f,
+      tradeAppraisal: bytes[offset + 0x0d]! >> 4,
+      tradeThreshold: bytes[offset + 0x0e]! & 0x0f,
+      tradePatience: bytes[offset + 0x0e]! >> 4,
+      toughness: Array.from(bytes.slice(offset, offset + 4), signedByte),
       vitality: bytes[offset + 4]!,
       strength: bytes[offset + 5]!,
       dexterity: bytes[offset + 6]!,
       intelligence: bytes[offset + 7]!,
-      remainsItemId: remainsCode === 0 ? undefined : 0xd8 + remainsCode / 2,
-      bloodType: remainsAndBlood & 0x0f,
+      fluidItemId: fluidCode === 0 ? undefined : 0xd8 + fluidCode,
+      corpseItemId: corpseCode === 0 ? undefined : 0xc0 + corpseCode,
+      deathSound: deathAndFluids & 0x07,
+      bleedType: (deathAndFluids >> 3) & 0x03,
       generalTypeStringIndex: bytes[offset + 9]!,
-      passiveness: bytes[offset + 10]!,
-      defense: bytes[offset + 11]!,
+      damagesWeaponOnCriticalMiss: (bytes[offset + 10]! & 0x01) !== 0,
+      summonExcluded: (bytes[offset + 10]! & 0x02) !== 0,
+      passive: (bytes[offset + 10]! & 0x02) !== 0,
+      swimmer: (bytes[offset + 10]! & 0x40) !== 0,
+      flier: (bytes[offset + 10]! & 0x80) !== 0,
+      alternateMovementSpeed: bytes[offset + 11]!,
+      defense: bytes[offset + 18]!,
       movementSpeed: bytes[offset + 12]!,
-      poisonDamage: bytes[offset + 15]! & 0x0f,
-      category: bytes[offset + 16]!,
-      equipmentDamage: bytes[offset + 17]!,
+      poisonDamage: bytes[offset + 15]!,
+      category: bytes[offset + 16]! & 0x0f,
+      defenderImpactSoundClass: (bytes[offset + 16]! >> 4) & 0x03,
+      attackerImpactSoundClass: bytes[offset + 16]! >> 6,
+      travelRange: bytes[offset + 0x1c]! >> 4,
+      morale: bytes[offset + 0x1c]! & 0x0f,
+      stealthQuietness: bytes[offset + 0x1d]! & 0x0f,
+      stealthVisibility: bytes[offset + 0x1d]! >> 4,
+      noiseDetectionRange: bytes[offset + 0x1e]! & 0x0f,
+      sightDetectionRange: bytes[offset + 0x1e]! >> 4,
+      animationChangeProbability: bytes[offset + 0x1f]! & 0x0f,
+      awarenessCheckProbability: bytes[offset + 0x1f]! >> 4,
+      baseHitChance: bytes[offset + 17]!,
       attackChanceToHit: [bytes[offset + 0x13]!, bytes[offset + 0x16]!, bytes[offset + 0x19]!],
       attackDamage: [bytes[offset + 0x14]!, bytes[offset + 0x17]!, bytes[offset + 0x1a]!],
       attackProbability: [bytes[offset + 0x15]!, bytes[offset + 0x18]!, bytes[offset + 0x1b]!],
-      lootItemIds: [
+      weaponLootItemIds: [
         (firstLoot & 1) !== 0 ? firstLoot >> 1 : -1,
         (secondLoot & 1) !== 0 ? secondLoot >> 1 : -1,
-        thirdLoot !== 0 ? thirdLoot >> 4 : -1,
-        fourthLoot !== 0 ? fourthLoot >> 4 : -1,
       ].filter((itemId) => itemId >= 0),
+      otherLoot: otherLoot.map((encoded) => ({ itemId: encoded >> 4, probability: encoded & 0x0f })),
+      foodLoot: { itemId: 0xb0 + (foodLoot >> 4), probability: foodLoot & 0x0f },
+      valuableLootProbability: valuableLoot >> 4,
+      valuableLootMultiple: valuableLoot & 0x0f,
       experience: uint16(bytes, offset + 40),
       spells: Array.from(bytes.slice(offset + 0x2a, offset + 0x2d), signedByte),
+      spellPower: bytes[offset + 0x2d]! >> 1,
+      caster: (bytes[offset + 0x2d]! & 1) !== 0,
+      doorOpenSkill: bytes[offset + 0x2e]!,
     };
   });
   const containers = Array.from({ length: containerCount }, (_, index): ContainerProperty => {
@@ -374,7 +500,28 @@ export function parseObjectProperties(bytes: Uint8Array): ObjectProperties {
   const food = Array.from({ length: foodCount }, (_, index): FoodProperty => ({
     nutrition: signedByte(bytes[foodOffset + index]!),
   }));
-  return { meleeWeapons, rangedWeapons, armour, critters, containers, lightSources, food };
+  const animations = Array.from(
+    { length: animationCount },
+    (_, index): AnimationObjectProperty => {
+      const offset = animationOffset + index * animationRecordSize;
+      return {
+        type: bytes[offset]!,
+        startFrame: bytes[offset + 2]!,
+        frameCount: bytes[offset + 3]!,
+      };
+    },
+  );
+  return {
+    meleeWeapons,
+    rangedWeapons,
+    rangedProjectiles,
+    armour,
+    critters,
+    containers,
+    lightSources,
+    food,
+    animations,
+  };
 }
 
 export function parseItemCombinationRules(bytes: Uint8Array): ItemCombinationRule[] {
@@ -451,6 +598,47 @@ export function objectNoun(strings: GameStrings, itemId: number): string {
     .replaceAll("_", " ");
 }
 
+export function sourceObjectDescription(
+  strings: GameStrings,
+  properties: readonly CommonObjectProperty[],
+  object: LevelObject,
+  magic: { magical?: boolean; cursed?: boolean; suffix?: string } = {},
+): string {
+  const property = properties[object.itemId];
+  const quantity = object.quantityFlag && object.specialLink < 0x200
+    ? Math.max(1, object.specialLink)
+    : 0;
+  const forms = strings.get(4, object.itemId).split("&");
+  let noun = quantity > 1 && forms[1] ? forms[1] : forms[0] ?? `object_${object.itemId}`;
+  if (quantity > 1 && forms.length === 1) noun += "s";
+  noun = noun
+    .replace(/^an?_/, "")
+    .replace(/^some_/, quantity > 1 ? "" : "some ")
+    .replace(/^the_/, "the ")
+    .replaceAll("_", " ");
+
+  let qualityClass = 0;
+  if (object.quality > 0) {
+    if (object.quality === 1) {
+      if ((object.itemId & 0x1f8) !== 0x90) qualityClass = 1;
+    } else if (property?.qualityClass === 3) qualityClass = 5;
+    else qualityClass = 1 + (object.quality >> 4);
+  }
+  const quality = strings.get(5, (property?.qualityType ?? 0) * 6 + qualityClass).trim();
+  const adjective = [quality, magic.cursed ? "cursed" : "", magic.magical ? "magical" : ""]
+    .filter(Boolean)
+    .join(" ");
+  const quantityText = quantity > 1 ? `${quantity} ` : "";
+  const someNoun = noun.startsWith("some ");
+  const articleTarget = adjective || noun;
+  const article = quantity > 1 || someNoun ? "" : /^[aeiou]/i.test(articleTarget) ? "an " : "a ";
+  let description = `${article}${quantityText}${adjective ? `${adjective} ` : ""}${noun}${magic.suffix ?? ""}`;
+  if (property?.canHaveOwner && object.owner > 0 && object.owner <= 27) {
+    description += ` belonging to${strings.get(1, 370 + object.owner)}`;
+  }
+  return description;
+}
+
 export function formatObjectName(strings: GameStrings, object: LevelObject): string {
   const source = strings.get(4, object.itemId);
   if (!source) return `object ${object.itemId}`;
@@ -491,6 +679,32 @@ export function lookAtObjectText(strings: GameStrings, object: LevelObject): str
   return `${strings.get(1, 260)}${formatObjectName(strings, object)}`;
 }
 
+export function sourcePunctuatedLookText(text: string): string {
+  return text.split("\n").map((line) => {
+    const trimmed = line.trimEnd();
+    return trimmed === "" || /[.!?:]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+  }).join("\n");
+}
+
+export function sourceBonesIdentityText(
+  strings: GameStrings,
+  object: Pick<LevelObject, "itemId" | "owner" | "specialLink">,
+): string | undefined {
+  if (object.itemId < 0xc2 || object.itemId > 0xc6) return undefined;
+  if (object.owner === 0 || object.owner === 40 || (object.owner >= 60 && object.owner !== 63)) {
+    return undefined;
+  }
+  const plural = object.itemId === 0xc6 || object.specialLink > 1;
+  const identity = object.owner === 63
+    ? "an adventurer."
+    : `${formatObjectName(strings, {
+      ...object,
+      itemId: 0x40 + object.owner,
+      quantityFlag: false,
+    } as LevelObject)}.`;
+  return `${strings.get(1, plural ? 23 : 22)}${identity}`;
+}
+
 export function containerContents(level: Level, container: LevelObject): LevelObject[] {
   const contents: LevelObject[] = [];
   const visited = new Set<number>();
@@ -499,7 +713,7 @@ export function containerContents(level: Level, container: LevelObject): LevelOb
     visited.add(index);
     const object = level.objectTable[index];
     if (!object) break;
-    if (object.itemId !== LOCK_ITEM_ID) contents.push(object);
+    contents.push(object);
     index = object.next;
   }
   return contents;

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { parseBitmapFont } from "./bitmap-font";
+import { appendBitmapMessageLines, parseBitmapFont } from "./bitmap-font";
 
 describe("original Ultima Underworld bitmap fonts", () => {
   it("decodes every variable-width FONT5X6P glyph", () => {
@@ -26,5 +26,14 @@ describe("original Ultima Underworld bitmap fonts", () => {
       expect(font.height, name).toBe(layout.height);
       expect(font.glyphs, name).toHaveLength(layout.glyphs);
     }
+  });
+
+  it("retains the last four wrapped source message-scroll lines", () => {
+    let history = appendBitmapMessageLines([], "first");
+    history = appendBitmapMessageLines(history, "second\nthird");
+    history = appendBitmapMessageLines(history, "fourth");
+    history = appendBitmapMessageLines(history, "fifth");
+    expect(history).toEqual(["second", "third", "fourth", "fifth"]);
+    expect(appendBitmapMessageLines([], "one two three", 4, 7)).toEqual(["one two", "three"]);
   });
 });

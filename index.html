@@ -8,6 +8,8 @@
   <body>
     <main id="app">
       <section id="game-shell" aria-label="Ultima Underworld game">
+        <canvas id="presentation" width="320" height="200" aria-label="Ultima Underworld title and character creation" hidden></canvas>
+        <canvas id="source-cursor" width="1" height="1" aria-hidden="true" hidden></canvas>
         <canvas id="hud" width="320" height="200"></canvas>
         <canvas id="interaction-overlay" width="320" height="200" aria-hidden="true"></canvas>
         <div id="view"></div>
@@ -16,7 +18,12 @@
         <input id="quantity-input" type="number" min="1" inputmode="numeric" aria-label="Quantity to move" hidden>
         <div id="crosshair" aria-hidden="true"></div>
       </section>
-      <p id="instructions">WASD moves. Mouse looks. Right-click acts. T/G/L/F/U select modes. E uses. Q drops.</p>
+      <p id="instructions">Hold left mouse in the view to move. W/S/X run, walk, back. A/D turn. Z/C strafe. J jumps. 1/2/3 look.</p>
+      <div id="native-save-controls">
+        <button id="native-save-import" type="button">Import native UW1 save ZIP</button>
+        <span id="native-save-status" role="status" aria-live="polite"></span>
+        <input id="native-save-input" type="file" accept=".zip,application/zip" hidden>
+      </div>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

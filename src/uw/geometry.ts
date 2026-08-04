@@ -147,7 +147,7 @@ function appendWall(bucket: Bucket, bottomA: Point, bottomB: Point, topA: number
 
 function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: number, y: number): void {
   const floor = bucketFor(buckets, `f:${tile.floorTexture}`);
-  const ceiling = bucketFor(buckets, `f:${tile.ceilingTexture}`);
+  const ceiling = bucketFor(buckets, `c:${tile.ceilingTexture}`);
   const h = tile.floorHeight;
   const hs = h + 8;
   const sw: Point = [x, y, h];
@@ -263,4 +263,10 @@ export function buildLevelMeshes(
   }
 
   return { group, triangleCount };
+}
+
+export function setLevelCeilingsVisible(meshes: LevelMeshes, visible: boolean): void {
+  for (const child of meshes.group.children) {
+    if (child.name.startsWith("c:")) child.visible = visible;
+  }
 }

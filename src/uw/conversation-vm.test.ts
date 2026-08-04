@@ -81,7 +81,57 @@ describe("conversation virtual machine", () => {
     conversation.memorySlotCount = 3;
     const vm = new ConversationVm(conversation, {}, [7, 2, 41]);
     vm.step();
-    expect(vm.replacePlaceholders("@GI0 @SI-1 @PI-2", () => ""))
-      .toBe("7 41 41");
+    expect(vm.replacePlaceholders("@GI0 @SI-1 @PI-2 @GI0C2 @SI-2C2", () => ""))
+      .toBe("7 41 41 2 41");
+  });
+
+  it("uses signed 16-bit values and bitwise OR and AND operations", () => {
+    const signedComparison = new ConversationVm(record([
+      0x16, -2,
+      0x16, 1,
+      0x0b,
+      0x23,
+      0x26,
+    ]));
+    expect(signedComparison.run().resultRegister).toBe(1);
+
+    const bitwiseOr = new ConversationVm(record([
+      0x16, 0x10,
+      0x16, 1,
+      0x06,
+      0x23,
+      0x26,
+    ]));
+    expect(bitwiseOr.run().resultRegister).toBe(0x11);
+
+    const bitwiseAnd = new ConversationVm(record([
+      0x16, 6,
+      0x16, 3,
+      0x07,
+      0x23,
+      0x26,
+    ]));
+    expect(bitwiseAnd.run().resultRegister).toBe(2);
+  });
+
+  it("resolves effective addresses from the source memory-slot base", () => {
+    const vm = new ConversationVm(record([
+      0x17, -1,
+      0x1f,
+      0x23,
+      0x26,
+    ]), {}, [7, 42]);
+    expect(vm.run().resultRegister).toBe(42);
+  });
+
+  it("preserves the source 0x7fff divide-by-zero stack result", () => {
+    const vm = new ConversationVm(record([
+      0x16, 10,
+      0x16, 0,
+      0x04,
+      0x26,
+    ]));
+    vm.run();
+    expect(vm.stackTop).toBe(0x7fff);
   });
 });

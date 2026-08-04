@@ -35,6 +35,8 @@ export interface Level {
   tiles: Tile[];
   objects: LevelObject[];
   objectTable: Array<LevelObject | undefined>;
+  freeMobileObjectIndices?: number[];
+  freeStaticObjectIndices?: number[];
   wallTextureMap: number[];
   floorTextureMap: number[];
   doorTextureMap: number[];
@@ -60,22 +62,143 @@ export interface LevelObject {
   quality: number;
   hidden: boolean;
   quantityFlag: boolean;
+  sourceSpell?: {
+    encodedLink: number;
+    flags: number;
+    charges?: number;
+    linkedObjectIndex?: number;
+  };
+  sourceDamageTrap?: {
+    damage: number;
+    poison: boolean;
+    linkedObjectIndex: number;
+  };
   mobile?: MobileObjectState;
+}
+
+export function allocateLevelObjectIndex(level: Level, mobile: boolean): number | undefined {
+  const start = mobile ? 1 : 0x100;
+  const end = mobile ? 0x100 : 0x400;
+  const freeIndices = mobile ? level.freeMobileObjectIndices : level.freeStaticObjectIndices;
+  if (freeIndices) {
+    while (freeIndices.length > 0) {
+      const index = freeIndices.pop()!;
+      if (index >= start && index < end) return index;
+    }
+    return undefined;
+  }
+  for (let index = start; index < end; index += 1) {
+    if (level.objectTable[index] === undefined) return index;
+  }
+  return undefined;
+}
+
+export function registerLevelObject(level: Level, object: LevelObject, inWorld: boolean): void {
+  if (object.listIndex > 0 && object.listIndex < level.objectTable.length) {
+    const freeIndices = object.listIndex < 0x100
+      ? level.freeMobileObjectIndices
+      : level.freeStaticObjectIndices;
+    const freeIndex = freeIndices?.indexOf(object.listIndex) ?? -1;
+    if (freeIndex >= 0) freeIndices!.splice(freeIndex, 1);
+    level.objectTable[object.listIndex] = object;
+  }
+  if (inWorld && !level.objects.includes(object)) level.objects.push(object);
+}
+
+function objectOwnsLinkedList(object: LevelObject): boolean {
+  return !object.quantityFlag ||
+    (object.itemId >= 0x180 && object.itemId <= 0x190) ||
+    (object.itemId >= 0x1a0 && object.itemId <= 0x1a6);
+}
+
+export function isLevelObjectAllocated(level: Level, listIndex: number): boolean {
+  if (listIndex <= 0 || listIndex >= level.objectTable.length) return false;
+  const freeIndices = listIndex < 0x100
+    ? level.freeMobileObjectIndices
+    : level.freeStaticObjectIndices;
+  return !freeIndices?.includes(listIndex) && level.objectTable[listIndex] !== undefined;
+}
+
+export function unlinkLevelObject(level: Level, object: LevelObject): boolean {
+  const listIndex = object.listIndex;
+  if (listIndex <= 0 || listIndex >= level.objectTable.length) return false;
+  let unlinked = false;
+  const replacement = object.next;
+  for (const tile of level.tiles) {
+    if (tile.objectList !== listIndex) continue;
+    tile.objectList = replacement;
+    unlinked = true;
+  }
+  for (const candidate of level.objectTable) {
+    if (!candidate || candidate === object) continue;
+    if (!isLevelObjectAllocated(level, candidate.listIndex)) continue;
+    if (candidate.next === listIndex) {
+      candidate.next = replacement;
+      unlinked = true;
+    }
+    if (objectOwnsLinkedList(candidate) && candidate.specialLink === listIndex) {
+      candidate.specialLink = replacement;
+      unlinked = true;
+    }
+  }
+  object.next = 0;
+  return unlinked;
+}
+
+export function linkLevelObjectToTile(level: Level, object: LevelObject): boolean {
+  if (object.listIndex <= 0 || level.objectTable[object.listIndex] !== object) return false;
+  const tile = object.tileX >= 0 && object.tileX < MAP_SIZE && object.tileY >= 0 && object.tileY < MAP_SIZE
+    ? level.tiles[object.tileY * MAP_SIZE + object.tileX]
+    : undefined;
+  if (!tile) return false;
+  unlinkLevelObject(level, object);
+  object.next = tile.objectList;
+  tile.objectList = object.listIndex;
+  return true;
+}
+
+export function releaseLevelObject(level: Level, object: LevelObject): void {
+  const listIndex = object.listIndex;
+  unlinkLevelObject(level, object);
+  if (listIndex > 0 && level.objectTable[listIndex] === object) {
+    level.objectTable[listIndex] = undefined;
+    const freeIndices = listIndex < 0x100 ? level.freeMobileObjectIndices : level.freeStaticObjectIndices;
+    if (freeIndices && !freeIndices.includes(listIndex)) freeIndices.push(listIndex);
+  }
+  const index = level.objects.indexOf(object);
+  if (index >= 0) level.objects.splice(index, 1);
 }
 
 export interface MobileObjectState {
   hitPoints: number;
+  projectileHeading?: number;
+  nextFrame?: number;
+  tileState?: number;
+  active?: boolean;
   goal: number;
   goalTarget: number;
+  animationFrame?: number;
   level: number;
+  targetZHeight: number;
+  targetX: number;
+  targetY: number;
+  swingChargeIndex: number;
+  spawnedCritter: boolean;
+  powerful: boolean;
   talkedTo: boolean;
+  lootSpawned?: boolean;
   attitude: number;
-  height: number;
+  allied?: boolean;
+  projectileSourceId?: number;
+  projectileSpeed?: number;
+  projectilePitch?: number;
+  animation?: number;
   homeX: number;
   homeY: number;
   npcHeading: number;
   hunger: number;
   whoAmI: number;
+  specialDeathState?: number;
 }
 
 export interface GraphicFrame {
@@ -125,7 +248,7 @@ export function parsePalette(bytes: Uint8Array, paletteIndex = 0): Uint8Array {
   for (let index = 0; index < 256; index += 1) {
     for (let channel = 0; channel < 3; channel += 1) {
       const sixBit = bytes[paletteOffset + index * 3 + channel]!;
-      colors[index * 4 + channel] = sixBit << 2;
+      colors[index * 4 + channel] = sixBit << 2 | sixBit >> 4;
     }
     colors[index * 4 + 3] = index === 0 ? 0 : 255;
   }
@@ -443,7 +566,9 @@ export function parseLevel(
   const blocks = parseArchiveBlocks(archiveBytes);
   const mapBlock = blocks[levelIndex];
   const textureBlock = blocks[18 + levelIndex];
-  if (!mapBlock || mapBlock.byteLength < 0x4000) {
+  const automapBlock = blocks[27 + levelIndex];
+  const noteBlock = blocks[36 + levelIndex];
+  if (!mapBlock || mapBlock.byteLength < 0x7c06) {
     throw new Error(`Level ${levelIndex} tilemap block is missing or truncated`);
   }
   if (!textureBlock || textureBlock.byteLength < 122) {
@@ -510,21 +635,37 @@ export function parseLevel(
     if (listIndex < 0x100) {
       const goal = uint16(mapBlock, offset + 0x0b);
       const status = uint16(mapBlock, offset + 0x0d);
-      const height = uint16(mapBlock, offset + 0x0f);
+      const target = uint16(mapBlock, offset + 0x0f);
       const home = uint16(mapBlock, offset + 0x16);
       object.mobile = {
         hitPoints: mapBlock[offset + 0x08]!,
+        projectileHeading: mapBlock[offset + 0x09]!,
+        nextFrame: mapBlock[offset + 0x0a]! & 0x0f,
+        tileState: (mapBlock[offset + 0x0a]! >> 4) & 0x07,
+        active: (mapBlock[offset + 0x0a]! & 0x80) !== 0,
         goal: goal & 0x0f,
         goalTarget: (goal >> 4) & 0xff,
+        animationFrame: goal >> 12,
         level: status & 0x0f,
+        targetZHeight: (status >> 4) & 0x0f,
+        targetX: target & 0x3f,
+        targetY: (target >> 6) & 0x3f,
+        swingChargeIndex: (target >> 12) & 0x0f,
+        spawnedCritter: (status & 0x0100) !== 0,
+        powerful: (status & 0x0400) !== 0,
         talkedTo: (status & 0x2000) !== 0,
+        lootSpawned: (status & 0x1000) !== 0,
         attitude: (status >> 14) & 0x03,
-        height: (height >> 6) & 0x3f,
+        projectileSourceId: mapBlock[offset + 0x12]!,
+        projectileSpeed: mapBlock[offset + 0x14]! & 0x07,
+        projectilePitch: mapBlock[offset + 0x14]! >> 3,
+        animation: mapBlock[offset + 0x15]! & 0x3f,
         homeX: (home >> 10) & 0x3f,
         homeY: (home >> 4) & 0x3f,
         npcHeading: mapBlock[offset + 0x18]! & 0x1f,
-        hunger: mapBlock[offset + 0x19]! & 0x3f,
+        hunger: mapBlock[offset + 0x19]!,
         whoAmI: mapBlock[offset + 0x1a]!,
+        specialDeathState: (mapBlock[offset + 0x0a]! >> 4) & 0x07,
       };
     }
     objectTable[listIndex] = object;
@@ -551,16 +692,49 @@ export function parseLevel(
     }
   }
 
+  const mobileFreeCount = uint16(mapBlock, 0x7c02);
+  const staticFreeCount = uint16(mapBlock, 0x7c04);
+  ensureRange(mapBlock, 0x7300, mobileFreeCount * 2, `level ${levelIndex} mobile object free list`);
+  ensureRange(mapBlock, 0x74fc, staticFreeCount * 2, `level ${levelIndex} static object free list`);
+  const freeMobileObjectIndices = Array.from({ length: mobileFreeCount }, (_, index) =>
+    uint16(mapBlock, 0x7300 + index * 2),
+  );
+  const freeStaticObjectIndices = Array.from({ length: staticFreeCount }, (_, index) =>
+    uint16(mapBlock, 0x74fc + index * 2),
+  );
+  const automap = automapBlock && automapBlock.byteLength >= MAP_SIZE * MAP_SIZE
+    ? automapBlock.slice(0, MAP_SIZE * MAP_SIZE)
+    : new Uint8Array(MAP_SIZE * MAP_SIZE).fill(0xff);
+  const mapNotes: Array<{ text: string; x: number; y: number }> = [];
+  if (noteBlock && noteBlock.byteLength > 0) {
+    if (noteBlock.byteLength % 54 !== 0) {
+      throw new Error(`Level ${levelIndex} map-note block has invalid length ${noteBlock.byteLength}`);
+    }
+    for (let offset = 0; offset < noteBlock.byteLength; offset += 54) {
+      const terminator = noteBlock.indexOf(0, offset);
+      const end = terminator >= offset && terminator < offset + 50 ? terminator : offset + 50;
+      const text = String.fromCharCode(...noteBlock.slice(offset, end));
+      if (!text) continue;
+      mapNotes.push({
+        text,
+        x: uint16(noteBlock, offset + 50),
+        y: 200 - uint16(noteBlock, offset + 52),
+      });
+    }
+  }
+
   return {
     index: levelIndex,
     tiles,
     objects,
     objectTable,
+    freeMobileObjectIndices,
+    freeStaticObjectIndices,
     wallTextureMap,
     floorTextureMap,
     doorTextureMap,
-    automap: new Uint8Array(MAP_SIZE * MAP_SIZE).fill(0xff),
-    mapNotes: [],
+    automap,
+    mapNotes,
   };
 }
 

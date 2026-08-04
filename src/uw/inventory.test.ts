@@ -43,9 +43,16 @@ function commonProperties(): CommonObjectProperty[] {
     height: 0,
     radius: 0,
     mass: 1,
+    stackable: 1,
     monetaryValue: 0,
     qualityClass: 0,
     qualityType: 0,
+    renderType: 0,
+    cullingPriority: 0,
+    projectileCullingPriority: 0,
+    damageScaleFlags: 0,
+    isCollisionSurface: false,
+    noCollision: false,
     canHaveOwner: false,
     canBeLookedAt: true,
     canBePickedUp: true,
@@ -54,12 +61,42 @@ function commonProperties(): CommonObjectProperty[] {
 }
 
 describe("native inventory rules", () => {
+  it("returns a consumed final stack record through the production registry", () => {
+    const released: LevelObject[] = [];
+    const inventory = new PlayerInventory(
+      commonProperties(),
+      parseObjectProperties(objectDat()),
+      30,
+      [],
+      {
+        allocate: () => 0x200,
+        register: () => undefined,
+        release: (consumed) => released.push(consumed),
+      },
+    );
+    const food = object(0xb0, { quantityFlag: true, specialLink: 2 });
+    expect(inventory.addObject(food)).toBe("placed");
+    expect(inventory.consume(food)).toBe(true);
+    expect(food.specialLink).toBe(1);
+    expect(released).toEqual([]);
+    expect(inventory.consume(food)).toBe(true);
+    expect(released).toEqual([food]);
+  });
+
+  it("closes world containers safely when the navigation stack is empty", () => {
+    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30);
+    inventory.closeWorldContainers();
+    expect(inventory.openContainer).toBeUndefined();
+  });
+
   it("decodes armour and container constraints from OBJECTS.DAT", () => {
     const properties = parseObjectProperties(objectDat());
     expect(properties.armour).toHaveLength(32);
     expect(properties.meleeWeapons).toHaveLength(16);
     expect(properties.rangedWeapons).toHaveLength(8);
-    expect(properties.rangedWeapons[0]).toEqual({ ammunitionItemId: 0x10, damage: 3, durability: 15 });
+    expect(properties.rangedProjectiles).toHaveLength(8);
+    expect(properties.rangedProjectiles[4]).toEqual({ damage: 28, motionType: 24, damageType: 245 });
+    expect(properties.rangedWeapons[0]).toEqual({ ammunitionItemId: 0x10, damage: 3, motionType: 15 });
     expect(properties.critters).toHaveLength(64);
     expect(properties.containers).toHaveLength(16);
     expect(properties.armour[0]!.category).toBe(ArmourCategory.Body);
@@ -106,10 +143,17 @@ describe("native inventory rules", () => {
     expect(inventory.interactEquipment("head")).toBe("placed");
     const armour = properties.armour[hat.itemId - 0x20]!;
     expect(inventory.armourProtection).toBe(1 + ((armour.protection * hat.quality) >> 6));
+    expect(inventory.armourToughness(3)).toBe(armour.protection);
+    expect(inventory.armourToughness(0)).toBe(0);
   });
 
   it("merges compatible quantity records and preserves incompatible key ownership", () => {
-    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30);
+    const released: LevelObject[] = [];
+    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30, [], {
+      allocate: () => 0x200,
+      register: () => undefined,
+      release: (merged) => released.push(merged),
+    });
     const first = object(0x151, { quantityFlag: true, specialLink: 3, quality: 20 });
     const second = object(0x151, { quantityFlag: true, specialLink: 2, quality: 20 });
     expect(inventory.pickupWorld(first)).toBe("picked-up");
@@ -117,6 +161,7 @@ describe("native inventory rules", () => {
     expect(inventory.pickupWorld(second)).toBe("picked-up");
     expect(inventory.interactVisible(0)).toBe("merged");
     expect(first.specialLink).toBe(5);
+    expect(released).toEqual([second]);
 
     const keyOne = object(0x100, { quantityFlag: true, specialLink: 1, owner: 4 });
     const keyTwo = object(0x100, { quantityFlag: true, specialLink: 1, owner: 7 });
@@ -135,6 +180,20 @@ describe("native inventory rules", () => {
     expect(arrows.specialLink).toBe(4);
     expect(inventory.hand?.specialLink).toBe(3);
     expect(inventory.hand?.listIndex).toBeLessThan(0);
+  });
+
+  it("keeps the native object identity on the transferred side of a quantity split", () => {
+    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30, [], {
+      allocate: () => 0x200,
+      register: () => undefined,
+      release: () => undefined,
+    });
+    const arrows = object(0x151, { quantityFlag: true, specialLink: 7 });
+    expect(inventory.addObject(arrows)).toBe("placed");
+    expect(inventory.splitPlayerTransferQuantity(arrows, 3)).toBe(true);
+    expect(arrows.specialLink).toBe(3);
+    expect(inventory.backpack[0]).toMatchObject({ listIndex: 0x200, specialLink: 4 });
+    expect(inventory.allObjects()).not.toContain(arrows);
   });
 
   it("applies CMB.DAT replacement masks when one item is dropped on another", () => {
@@ -220,6 +279,41 @@ describe("native inventory rules", () => {
     expect(inventory.pickupWorld(object(0, { quantityFlag: true, specialLink: 6 }))).toBe("too-heavy");
   });
 
+  it("searches nested container trees for protected quest objects", () => {
+    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30);
+    const sack = object(0x80);
+    const box = object(0x81);
+    const talisman = object(0x0a);
+    inventory.registerContainer(sack, [box]);
+    inventory.registerContainer(box, [talisman]);
+    expect(sack.specialLink).toBe(box.listIndex);
+    expect(box.specialLink).toBe(talisman.listIndex);
+    expect(box.next).toBe(0);
+    expect(talisman.next).toBe(0);
+    expect(inventory.objectTreeSome(sack, (candidate) => candidate.itemId === 0x0a)).toBe(true);
+    expect(inventory.objectTreeSome(sack, (candidate) => candidate.itemId === 0x36)).toBe(false);
+  });
+
+  it("rewrites native container heads and sibling links after moving nested items", () => {
+    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30);
+    const sack = object(0x80);
+    const first = object(0xa0);
+    const second = object(0xa1);
+    expect(inventory.pickupWorld(sack, [first, second])).toBe("picked-up");
+    expect(sack.specialLink).toBe(first.listIndex);
+    expect(first.next).toBe(second.listIndex);
+    expect(second.next).toBe(0);
+    expect(inventory.interactVisible(0)).toBe("placed");
+    expect(inventory.open(sack)).toBe("opened");
+    expect(inventory.interactVisible(0)).toBe("picked-up");
+    expect(sack.specialLink).toBe(second.listIndex);
+    expect(second.next).toBe(0);
+    expect(first.next).toBe(0);
+    expect(inventory.placeInParent()).toBe("placed");
+    expect(sack.specialLink).toBe(second.listIndex);
+    expect(first.next).toBe(0);
+  });
+
   it("does not interpret a readable object's special link as stack quantity", () => {
     const common = parseCommonObjectProperties(
       new Uint8Array(readFileSync("original/UW/DATA/COMOBJ.DAT")),
@@ -229,6 +323,27 @@ describe("native inventory rules", () => {
     const inventory = new PlayerInventory(common, parseObjectProperties(objectDat()), 20);
     expect(inventory.pickupWorld(sack, containerContents(level, sack))).toBe("picked-up");
     expect(inventory.objectWeightTenths(sack)).toBe(30);
+  });
+
+  it("preserves hidden lock and spell records ahead of visible container contents", () => {
+    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30);
+    const sack = object(0x80);
+    const lock = object(0x10f, { flags: 1 });
+    const spell = object(0x120, { flags: 4, specialLink: 0x208 });
+    const food = object(0xb0);
+    expect(inventory.pickupWorld(sack, [lock, spell, food])).toBe("picked-up");
+    expect(inventory.containerItems(sack)).toEqual([food]);
+    expect(inventory.allObjects()).toEqual([sack, lock, spell, food]);
+    expect(sack.specialLink).toBe(lock.listIndex);
+    expect(lock.next).toBe(spell.listIndex);
+    expect(spell.next).toBe(food.listIndex);
+    expect(food.next).toBe(0);
+
+    const snapshot = inventory.snapshot();
+    inventory.restore(snapshot);
+    const restoredSack = inventory.hand!;
+    expect(inventory.containerItems(restoredSack).map((item) => item.itemId)).toEqual([0xb0]);
+    expect(inventory.allObjects().map((item) => item.itemId)).toEqual([0x80, 0x10f, 0x120, 0xb0]);
   });
 
   it("adds and removes complete objects for conversation transfers", () => {

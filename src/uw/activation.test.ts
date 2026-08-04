@@ -1,12 +1,14 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   ActivationSystem,
   createActivationState,
+  type ActivationCallbacks,
   type ActivationWorld,
   type TeleportDestination,
 } from "./activation";
 import { GameStrings } from "./game-data";
-import { TileType, type Level, type LevelObject } from "./formats";
+import { TileType, parseLevel, type Level, type LevelObject } from "./formats";
 
 function object(listIndex: number, itemId: number, overrides: Partial<LevelObject> = {}): LevelObject {
   return {
@@ -63,6 +65,9 @@ function level(...objects: LevelObject[]): Level {
 class FakeWorld implements ActivationWorld {
   readonly open = new Map<number, boolean>();
   readonly removed = new Set<number>();
+  readonly crushed = new Set<number>();
+  readonly heights = new Map<number, number>();
+  readonly radii = new Map<number, number>();
   refreshed: LevelObject | undefined;
   created: LevelObject | undefined;
 
@@ -93,9 +98,27 @@ class FakeWorld implements ActivationWorld {
     return true;
   }
 
+  deleteObject(object: LevelObject): boolean {
+    this.removed.add(object.listIndex);
+    return true;
+  }
+
   createObject(template: LevelObject, tileX: number, tileY: number): LevelObject {
     this.created = { ...template, listIndex: -1, tileX, tileY, hidden: false };
     return this.created;
+  }
+
+  crushObject(object: LevelObject): boolean {
+    this.crushed.add(object.listIndex);
+    return false;
+  }
+
+  objectHeight(itemId: number): number {
+    return this.heights.get(itemId) ?? 0;
+  }
+
+  objectRadius(itemId: number): number {
+    return this.radii.get(itemId) ?? 0;
   }
 }
 
@@ -105,8 +128,11 @@ function strings(): GameStrings {
   general[3] = "There is no lock on that.";
   general[4] = "The door is now locked.";
   general[5] = "The door is now unlocked.";
+  general[0x83] = "The door is spiked.";
   general[194] = "You press the button.";
+  general[225] = " is angered by your action.";
   const nouns: string[] = [];
+  nouns[0x41] = "a_goblin";
   nouns[0x140] = "a_door";
   const levelText: string[] = [];
   levelText[3] = "A hidden mechanism moves.";
@@ -118,6 +144,26 @@ function strings(): GameStrings {
 }
 
 describe("source-backed object activation", () => {
+  it("resets the level-four Bullfrog puzzle across its source 8 by 8 grid", () => {
+    const sourceLevel = level();
+    sourceLevel.index = 3;
+    sourceLevel.tiles = Array.from({ length: 64 * 64 }, () => ({ ...sourceLevel.tiles[0]! }));
+    const state = createActivationState();
+    let terrainChanges = 0;
+    const activation = new ActivationSystem(sourceLevel, new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      terrainChanged: () => { terrainChanges += 1; },
+    }, state);
+    expect(activation.resetBullfrogPuzzle()).toBe(true);
+    expect(state.variables[26]).toBe(0x3f);
+    expect(sourceLevel.tiles[0x30 * 64 + 0x30]!.floorHeight).toBe(32);
+    expect(sourceLevel.tiles[0x36 * 64 + 0x36]!.floorHeight).toBe(32);
+    expect(sourceLevel.tiles[0x37 * 64 + 0x37]!.floorHeight).toBe(32);
+    expect(sourceLevel.tiles[0x2f * 64 + 0x2f]!.floorHeight).toBe(0);
+    expect(terrainChanges).toBe(1);
+  });
+
   it("honors lock flags and source key identifiers before opening a door", () => {
     const door = object(1, 0x140, { specialLink: 2 });
     const lock = object(2, 0x10f, { flags: 1, specialLink: 7 });
@@ -140,6 +186,45 @@ describe("source-backed object activation", () => {
     expect(world.isDoorOpen(door)).toBe(true);
   });
 
+  it("does not open a source door whose owner flag marks it as spiked", () => {
+    const door = object(1, 0x140, { owner: 63 });
+    const world = new FakeWorld([door]);
+    const messages: string[] = [];
+    const activation = new ActivationSystem(level(door), world, strings(), {
+      showMessage: (message) => messages.push(message),
+      teleport: () => undefined,
+    });
+
+    expect(activation.useObject(door, undefined, [])).toBe(true);
+    expect(world.isDoorOpen(door)).toBe(false);
+    expect(messages).toEqual(["The door is spiked."]);
+  });
+
+  it("dispatches UW1 door open before universal use and omits a close event", () => {
+    const door = object(1, 0x140, { specialLink: 2 });
+    const useTrigger = object(2, 0x1a2, { flags: 6, specialLink: 4, next: 3 });
+    const openTrigger = object(3, 0x1a5, { flags: 6, specialLink: 5 });
+    const useDamage = object(4, 0x180, { flags: 1, quality: 4 });
+    const openDamage = object(5, 0x180, { flags: 1, quality: 7 });
+    const world = new FakeWorld([door]);
+    const damage: number[] = [];
+    const activation = new ActivationSystem(
+      level(door, useTrigger, openTrigger, useDamage, openDamage),
+      world,
+      strings(),
+      {
+        showMessage: () => undefined,
+        teleport: () => undefined,
+        damagePlayer: (amount) => damage.push(amount),
+      },
+    );
+
+    expect(activation.useObject(door, undefined, [])).toBe(true);
+    expect(damage).toEqual([7, 4]);
+    expect(activation.useObject(door, undefined, [])).toBe(true);
+    expect(damage).toEqual([7, 4, 4]);
+  });
+
   it("routes a paired switch through a use trigger and door trap", () => {
     const door = object(1, 0x140, { tileX: 10, tileY: 11 });
     const button = object(2, 0x170, { specialLink: 3 });
@@ -159,7 +244,7 @@ describe("source-backed object activation", () => {
     expect(messages.at(-1)).toBe("You press the button.");
   });
 
-  it("prints level text once and decodes teleport trap destinations", () => {
+  it("prints level text once and preserves facing on UW1 teleport destinations", () => {
     const source = object(1, 0x100, { specialLink: 2 });
     const trigger = object(2, 0x1a2, { flags: 4, specialLink: 3 });
     const textTrap = object(3, 0x190, { flags: 4, owner: 3 });
@@ -181,17 +266,107 @@ describe("source-backed object activation", () => {
       levelIndex: 1,
       tileX: 12,
       tileY: 13,
-      heading: 3,
-      dropFromAbove: true,
+      heading: undefined,
+      dropFromAbove: false,
     }]);
+  });
+
+  it("finds an open trigger later in an object's source next chain", () => {
+    const source = object(1, 0xe7, { specialLink: 2 });
+    const unrelated = object(2, 0x10f, { next: 3 });
+    const trigger = object(3, 0x1a5, { flags: 6, specialLink: 4 });
+    const textTrap = object(4, 0x190, { flags: 4, owner: 3 });
+    const messages: string[] = [];
+    const activation = new ActivationSystem(level(source, unrelated, trigger, textTrap), new FakeWorld([]), strings(), {
+      showMessage: (message) => messages.push(message),
+      teleport: () => undefined,
+    });
+
+    expect(activation.notify("open", source)).toBe(true);
+    expect(messages).toEqual(["A hidden mechanism moves."]);
+  });
+
+  it("rolls Look triggers against Search skill and lets Reveal substitute 45", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a3, { flags: 6, z: 20, specialLink: 3 });
+    const textTrap = object(3, 0x190, { flags: 4, owner: 3 });
+    const messages: string[] = [];
+    const activation = new ActivationSystem(level(source, trigger, textTrap), new FakeWorld([]), strings(), {
+      showMessage: (message) => messages.push(message),
+      teleport: () => undefined,
+      searchSkill: () => 0,
+      random: () => 0,
+    });
+
+    expect(activation.notify("look", source)).toBe(false);
+    expect(messages).toEqual([]);
+    expect(activation.notify("look", source, undefined, 45)).toBe(true);
+    expect(messages).toEqual(["A hidden mechanism moves."]);
+  });
+
+  it("counts Reveal's first matching Look trigger even when Search 45 fails", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const unrelated = object(2, 0x10f, { next: 3 });
+    const trigger = object(3, 0x1a3, { flags: 6, z: 96, specialLink: 4, next: 5 });
+    const textTrap = object(4, 0x190, { flags: 4, owner: 3 });
+    const laterTrigger = object(5, 0x1a3, { flags: 6, specialLink: 4 });
+    const messages: string[] = [];
+    const activation = new ActivationSystem(
+      level(source, unrelated, trigger, textTrap, laterTrigger),
+      new FakeWorld([]),
+      strings(),
+      {
+        showMessage: (message) => messages.push(message),
+        teleport: () => undefined,
+        random: () => 0,
+      },
+    );
+
+    expect(activation.revealLookTrigger(source)).toBe(true);
+    expect(messages).toEqual([]);
+    source.quantityFlag = true;
+    expect(activation.revealLookTrigger(source)).toBe(false);
+  });
+
+  it("unlocks with magic without opening and follows the unlock trigger", () => {
+    const door = object(1, 0x140, { specialLink: 2 });
+    const lock = object(2, 0x10f, { flags: 1, next: 3 });
+    const trigger = object(3, 0x1a6, { flags: 6, specialLink: 4 });
+    const textTrap = object(4, 0x190, { flags: 4, owner: 3 });
+    const world = new FakeWorld([door]);
+    const messages: string[] = [];
+    const activation = new ActivationSystem(level(door, lock, trigger, textTrap), world, strings(), {
+      showMessage: (message) => messages.push(message),
+      teleport: () => undefined,
+    });
+
+    expect(activation.unlockWithSpell(door)).toBe(true);
+    expect(lock.flags & 1).toBe(0);
+    expect(world.isDoorOpen(door)).toBe(false);
+    expect(messages).toEqual(["A hidden mechanism moves."]);
+    expect(activation.unlockWithSpell(door)).toBe(false);
+  });
+
+  it("disarms only source damage, teleport, and arrow trap links", () => {
+    const chest = object(1, 0x80, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { specialLink: 3 });
+    const arrowTrap = object(3, 0x182);
+    const activation = new ActivationSystem(level(chest, trigger, arrowTrap), new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+    });
+
+    expect(activation.disarmTrapWithSpell(chest)).toBe(arrowTrap);
+    expect(trigger.specialLink).toBe(0);
+    expect(activation.disarmTrapWithSpell(chest)).toBeUndefined();
   });
 
   it("persists UW1 variables and follows successful check and inventory branches", () => {
     const source = object(1, 0x100, { specialLink: 2 });
     const trigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
-    const setVariable = object(3, 0x18d, { y: 5, z: 1, heading: 2, specialLink: 4 });
+    const setVariable = object(3, 0x18d, { flags: 1, y: 5, z: 1, heading: 2, specialLink: 4 });
     const checkVariable = object(4, 0x18e, { y: 5, z: 1, heading: 0, specialLink: 5 });
-    const inventoryTrap = object(5, 0x18c, { quality: 8, owner: 0, z: 1, specialLink: 6 });
+    const inventoryTrap = object(5, 0x18c, { flags: 1, quality: 8, owner: 0, z: 1, specialLink: 6 });
     const textTrap = object(6, 0x190, { flags: 1, owner: 3 });
     const key = object(7, 0x100);
     const world = new FakeWorld([]);
@@ -211,6 +386,32 @@ describe("source-backed object activation", () => {
 
     expect(activation.useObject(source, undefined, [key])).toBe(true);
     expect(state.variables[1]).toBe(5);
+    expect(messages).toEqual(["A hidden mechanism moves."]);
+
+    inventoryTrap.z = 0;
+    expect(activation.useObject(source, undefined, [key])).toBe(true);
+    expect(messages).toEqual(["A hidden mechanism moves.", "A hidden mechanism moves."]);
+  });
+
+  it("takes the linked object's next branch after a failed variable check", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
+    const check = object(3, 0x18e, { y: 6, z: 1, specialLink: 4 });
+    const trueText = object(4, 0x190, { flags: 1, owner: 1, next: 5 });
+    const falseText = object(5, 0x190, { flags: 1, owner: 3 });
+    const messages: string[] = [];
+    const activation = new ActivationSystem(
+      level(source, trigger, check, trueText, falseText),
+      new FakeWorld([]),
+      strings(),
+      {
+        showMessage: (message) => messages.push(message),
+        teleport: () => undefined,
+      },
+      createActivationState(),
+    );
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
     expect(messages).toEqual(["A hidden mechanism moves."]);
   });
 
@@ -238,7 +439,7 @@ describe("source-backed object activation", () => {
     });
 
     activation.activateMoveTrigger(object(9, 0x1a0));
-    const createSource = object(10, 0x100, { specialLink: 3 });
+    const createSource = object(10, 0x100);
     testLevel.objectTable[10] = createSource;
     expect(activation.useObject(createSource, undefined, [])).toBe(false);
     const createTrigger = object(11, 0x1a2, { flags: 6, specialLink: 3, quality: 0, owner: 0 });
@@ -253,10 +454,201 @@ describe("source-backed object activation", () => {
     testLevel.objectTable[13] = terrainTrigger;
     expect(activation.useObject(terrainSource, undefined, [])).toBe(true);
     expect(testLevel.tiles[0]!.type).toBe(TileType.Open);
-    expect(testLevel.tiles[0]!.floorHeight).toBe(16);
+    expect(testLevel.tiles[0]!.floorHeight).toBe(8);
     expect(testLevel.tiles[0]!.floorTexture).toBe(22);
     expect(testLevel.tiles[0]!.wallTexture).toBe(33);
-    expect(terrainChanges).toBe(1);
+    expect(template.z).toBe(8);
+
+    terrain.z = 120;
+    terrain.quality = 23;
+    terrain.heading = 7;
+    expect(activation.useObject(terrainSource, undefined, [])).toBe(true);
+    expect(testLevel.tiles[0]!.type).toBe(TileType.Open);
+    expect(testLevel.tiles[0]!.floorHeight).toBe(8);
+    expect(terrainChanges).toBe(2);
+
+    const staticObject = object(307, 0x80, { z: 8 });
+    testLevel.objects.push(staticObject);
+    testLevel.objectTable[staticObject.listIndex] = staticObject;
+    terrain.z = 16;
+    terrain.quality = 2;
+    terrain.heading = 0;
+    expect(activation.useObject(terrainSource, undefined, [])).toBe(true);
+    expect(testLevel.tiles[0]!.type).toBe(TileType.Solid);
+    expect(testLevel.tiles[0]!.floorHeight).toBe(16);
+    expect(template.z).toBe(16);
+    expect(testLevel.objectTable[staticObject.listIndex]).toBeUndefined();
+    expect(world.removed).toContain(staticObject.listIndex);
+    expect(terrainChanges).toBe(3);
+  });
+
+  it("moves overlapping neighbor objects and applies source ceiling crushing on raised terrain", () => {
+    const source = object(300, 0x100, { tileX: 10, tileY: 10, specialLink: 301 });
+    const trigger = object(301, 0x1a2, {
+      tileX: 10,
+      tileY: 10,
+      flags: 6,
+      specialLink: 302,
+      quality: 10,
+      owner: 10,
+    });
+    const terrain = object(302, 0x185, {
+      tileX: 10,
+      tileY: 10,
+      quality: 1,
+      z: 112,
+    });
+    const overlapping = object(303, 0x80, {
+      tileX: 9,
+      tileY: 10,
+      x: 7,
+      y: 3,
+      z: 0,
+      quality: 40,
+    });
+    const separated = object(304, 0x80, {
+      tileX: 9,
+      tileY: 10,
+      x: 5,
+      y: 3,
+      z: 0,
+      quality: 40,
+    });
+    const testLevel = level(source, trigger, terrain, overlapping, separated);
+    const baseTile = testLevel.tiles[0]!;
+    testLevel.tiles = Array.from({ length: 64 * 64 }, () => ({ ...baseTile }));
+    const world = new FakeWorld([]);
+    world.radii.set(0x80, 1);
+    world.heights.set(0x80, 16);
+    world.heights.set(0x7f, 32);
+    const damage: number[] = [];
+    const raised: number[] = [];
+    const activation = new ActivationSystem(testLevel, world, strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      damagePlayer: (amount) => damage.push(amount),
+      playerPosition: () => ({ worldX: 10.5, mapY: 10.5, height: 0 }),
+      raisePlayerTo: (height) => raised.push(height),
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(testLevel.tiles[10 * 64 + 10]!.floorHeight).toBe(112);
+    expect(overlapping.z).toBe(112);
+    expect(separated.z).toBe(0);
+    expect(world.crushed).toContain(overlapping.listIndex);
+    expect(world.crushed).not.toContain(separated.listIndex);
+    expect(damage).toEqual([0xff]);
+    expect(raised).toEqual([112]);
+  });
+
+  it("starts the UW1 ending from do-trap action 63", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
+    const ending = object(3, 0x183, { quality: 0x3f });
+    let ended = false;
+    const activation = new ActivationSystem(level(source, trigger, ending), new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      endGame: () => { ended = true; },
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(ended).toBe(true);
+  });
+
+  it("starts the source talking-door identity and dispatches both quake effects", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 7, specialLink: 3 });
+    const trap = object(3, 0x183, { flags: 1, quality: 42 });
+    const identities: number[] = [];
+    const quakes: Array<{ shake: boolean; bounceIntensity?: number }> = [];
+    const activation = new ActivationSystem(level(source, trigger, trap), new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      talkToIdentity: (whoAmI) => identities.push(whoAmI),
+      quake: (shake, bounceIntensity) => quakes.push({ shake, bounceIntensity }),
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(identities).toEqual([25]);
+    trap.quality = 62;
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(quakes).toEqual([{ shake: true, bounceIntensity: 0 }]);
+    trap.owner = 33;
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(quakes.at(-1)).toEqual({ shake: true, bounceIntensity: 33 });
+  });
+
+  it("targets the exact source jailor record and identity from do-trap action 50", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
+    const trap = object(3, 0x183, { quality: 50 });
+    const talks: Array<{ listIndex: number; whoAmI: number }> = [];
+    const activation = new ActivationSystem(level(source, trigger, trap), new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      talkToObject: (listIndex, whoAmI) => talks.push({ listIndex, whoAmI }),
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(talks).toEqual([{ listIndex: 251, whoAmI: 216 }]);
+  });
+
+  it("runs the source platform and level-four Bullfrog do-trap actions", () => {
+    const platformButton = object(1, 0x170, { flags: 2, specialLink: 2 });
+    const platformTrigger = object(2, 0x1a2, { flags: 6, quality: 0, owner: 0, specialLink: 3 });
+    const platformTrap = object(3, 0x183, { quality: 3, z: 16 });
+    const testLevel = level(platformButton, platformTrigger, platformTrap);
+    testLevel.index = 3;
+    testLevel.tiles = Array.from({ length: 64 * 64 }, () => ({ ...testLevel.tiles[0]! }));
+    const state = createActivationState();
+    state.variables[24] = 1;
+    state.variables[25] = 1;
+    state.variables[26] = 10;
+    let terrainChanges = 0;
+    const activation = new ActivationSystem(testLevel, new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      terrainChanged: () => { terrainChanges += 1; },
+    }, state);
+
+    expect(activation.useObject(platformButton, undefined, [])).toBe(true);
+    expect(testLevel.tiles[0]!.floorHeight).toBe(32);
+
+    const bullfrogButton = object(4, 0x170, { specialLink: 5 });
+    const bullfrogTrigger = object(5, 0x1a2, { flags: 6, quality: 0x30, owner: 0x30, specialLink: 6 });
+    const bullfrogTrap = object(6, 0x183, { quality: 24, owner: 0 });
+    testLevel.objectTable[4] = bullfrogButton;
+    testLevel.objectTable[5] = bullfrogTrigger;
+    testLevel.objectTable[6] = bullfrogTrap;
+    expect(activation.useObject(bullfrogButton, undefined, [])).toBe(true);
+    expect(state.variables[26]).toBe(9);
+    expect(testLevel.tiles[49 * 64 + 49]!.floorHeight).toBe(16);
+    expect(testLevel.tiles[48 * 64 + 48]!.floorHeight).toBe(8);
+    expect(terrainChanges).toBe(2);
+  });
+
+  it("consumes the four source emerald corners and creates the Vas rune", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, quality: 53, owner: 18, specialLink: 3 });
+    const puzzle = object(3, 0x183, { quality: 40 });
+    const emeralds = [
+      object(4, 0xa7, { tileX: 49, tileY: 14 }),
+      object(5, 0xa7, { tileX: 49, tileY: 22 }),
+      object(6, 0xa7, { tileX: 57, tileY: 14 }),
+      object(7, 0xa7, { tileX: 57, tileY: 22 }),
+    ];
+    const world = new FakeWorld([]);
+    const testLevel = level(source, trigger, puzzle, ...emeralds);
+    testLevel.tiles = Array.from({ length: 64 * 64 }, () => ({ ...testLevel.tiles[0]! }));
+    const activation = new ActivationSystem(testLevel, world, strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(world.removed).toEqual(new Set([4, 5, 6, 7]));
+    expect(world.created).toMatchObject({ itemId: 0xfd, tileX: 53, tileY: 19, x: 6, y: 6, z: 0x40 });
   });
 
   it("decodes direct damage and poison trap variants", () => {
@@ -280,5 +672,251 @@ describe("source-backed object activation", () => {
       { amount: 12, poison: false },
       { amount: 4, poison: true },
     ]);
+  });
+
+  it("launches arrow traps with the source fixed speed and two-step fine heading", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, quality: 19, owner: 46, specialLink: 3 });
+    const arrow = object(3, 0x182, {
+      quality: 0,
+      owner: 17,
+      x: 4,
+      y: 1,
+      z: 112,
+      heading: 5,
+      tileX: -1,
+      tileY: -1,
+    });
+    const projectiles: Parameters<NonNullable<ActivationCallbacks["launchProjectile"]>>[0][] = [];
+    const activation = new ActivationSystem(level(source, trigger, arrow), new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      launchProjectile: (event) => projectiles.push(event),
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(projectiles).toEqual([{
+      itemId: 17,
+      tileX: 19,
+      tileY: 46,
+      offsetX: 4,
+      offsetY: 1,
+      height: 112,
+      heading: 5.0625,
+      force: 0,
+    }]);
+  });
+
+  it("passes source major and minor classes from spell traps without repacking them", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
+    const spell = object(3, 0x186, { quality: 14, owner: 3 });
+    const casts: Array<[number, number, number]> = [];
+    const activation = new ActivationSystem(level(source, trigger, spell), new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      castSpell: (major, minor, trap) => casts.push([major, minor, trap.listIndex]),
+    });
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(casts).toEqual([[14, 3, 3]]);
+  });
+
+  it("starts remote views and stops trespass do-trap chains after angering matching NPCs", () => {
+    const source = object(1, 0x100, { specialLink: 2 });
+    const trigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
+    const cameraTrap = object(3, 0x183, { flags: 1, quality: 2, specialLink: 4 });
+    const trespassTrap = object(4, 0x183, { flags: 1, quality: 5, owner: 6, specialLink: 5 });
+    const chainedText = object(5, 0x190, { flags: 1, owner: 3 });
+    const goblin = object(6, 0x41, { mobile: {
+      hitPoints: 10,
+      goal: 0,
+      goalTarget: 0,
+      level: 1,
+      targetZHeight: 0,
+      targetX: 0,
+      targetY: 0,
+      swingChargeIndex: 0,
+      spawnedCritter: false,
+      powerful: false,
+      talkedTo: false,
+      attitude: 2,
+      homeX: 0,
+      homeY: 0,
+      npcHeading: 0,
+      hunger: 0,
+      whoAmI: 0,
+    } });
+    const remoteViews: number[] = [];
+    const messages: string[] = [];
+    const activation = new ActivationSystem(
+      level(source, trigger, cameraTrap, trespassTrap, chainedText, goblin),
+      new FakeWorld([]),
+      strings(),
+      {
+        showMessage: (message) => messages.push(message),
+        teleport: () => undefined,
+        remoteView: (trap) => remoteViews.push(trap.listIndex),
+        trespass: () => [goblin],
+      },
+    );
+
+    expect(activation.useObject(source, undefined, [])).toBe(true);
+    expect(remoteViews).toEqual([3]);
+    expect(messages).toEqual(["goblin is angered by your action."]);
+  });
+
+  it("unlinks and frees an entire one-shot trap chain and every shared trigger reference", () => {
+    const firstSource = object(300, 0x100, { specialLink: 301 });
+    const firstTrigger = object(301, 0x1a2, {
+      flags: 4,
+      quantityFlag: true,
+      specialLink: 305,
+    });
+    const secondSource = object(302, 0x100, { specialLink: 303 });
+    const secondTrigger = object(303, 0x1a2, {
+      flags: 4,
+      quantityFlag: true,
+      specialLink: 305,
+    });
+    const trap = object(305, 0x180, { flags: 2, quality: 7, specialLink: 306 });
+    const linkedTemplate = object(306, 0x80);
+    const testLevel = level(firstSource, firstTrigger, secondSource, secondTrigger, trap, linkedTemplate);
+    testLevel.freeMobileObjectIndices = [];
+    testLevel.freeStaticObjectIndices = [];
+    const world = new FakeWorld([]);
+    const damage: number[] = [];
+    const activation = new ActivationSystem(testLevel, world, strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      damagePlayer: (amount) => damage.push(amount),
+    });
+
+    expect(activation.useObject(firstSource, undefined, [])).toBe(true);
+    expect(damage).toEqual([7]);
+    expect(firstSource.specialLink).toBe(0);
+    expect(secondSource.specialLink).toBe(0);
+    expect(testLevel.objectTable[301]).toBeUndefined();
+    expect(testLevel.objectTable[303]).toBeUndefined();
+    expect(testLevel.objectTable[305]).toBeUndefined();
+    expect(testLevel.objectTable[306]).toBeUndefined();
+    expect(testLevel.freeStaticObjectIndices).toEqual([301, 303, 306, 305]);
+    expect(world.removed).toEqual(new Set([301, 303, 306, 305]));
+    expect(activation.useObject(secondSource, undefined, [])).toBe(false);
+    expect(activation.isInactive(firstTrigger)).toBe(true);
+    expect(activation.isInactive(secondTrigger)).toBe(true);
+  });
+
+  it("consumes a real one-shot level-two damage chain through the source free stack", () => {
+    const sourceLevel = parseLevel(
+      new Uint8Array(readFileSync("original/UW/DATA/LEV.ARK")),
+      1,
+    );
+    const trigger = sourceLevel.objectTable[880]!;
+    const trap = sourceLevel.objectTable[881]!;
+    expect(trigger).toMatchObject({ itemId: 0x1a0, flags: 4, specialLink: 881 });
+    expect(trap).toMatchObject({ itemId: 0x180, flags: 1 });
+    const initialFreeCount = sourceLevel.freeStaticObjectIndices!.length;
+    const damage: number[] = [];
+    const activation = new ActivationSystem(sourceLevel, new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      damagePlayer: (amount) => damage.push(amount),
+    });
+
+    activation.activateMoveTrigger(trigger);
+    expect(damage).toEqual([trap.quality]);
+    expect(sourceLevel.objectTable[880]).toBeUndefined();
+    expect(sourceLevel.objectTable[881]).toBeUndefined();
+    expect(sourceLevel.freeStaticObjectIndices).toHaveLength(initialFreeCount + 2);
+    expect(sourceLevel.freeStaticObjectIndices?.slice(-2)).toEqual([880, 881]);
+    expect(sourceLevel.tiles.some((tile) => tile.objectList === 880 || tile.objectList === 881)).toBe(false);
+  });
+
+  it("runs and disposes the source zero-reference direct-use trap path", () => {
+    const sourceLevel = parseLevel(
+      new Uint8Array(readFileSync("original/UW/DATA/LEV.ARK")),
+      1,
+    );
+    const potion = sourceLevel.objectTable[871]!;
+    const trap = sourceLevel.objectTable[859]!;
+    expect(potion).toMatchObject({ itemId: 0xbb, specialLink: 859 });
+    expect(trap).toMatchObject({ itemId: 0x180, flags: 0, quality: 10, owner: 1 });
+    const damage: Array<{ amount: number; poison: boolean }> = [];
+    const activation = new ActivationSystem(sourceLevel, new FakeWorld([]), strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      damagePlayer: (amount, poison) => damage.push({ amount, poison }),
+    });
+
+    expect(activation.notify("use", potion)).toBe(true);
+    expect(damage).toEqual([{ amount: 10, poison: true }]);
+    expect(potion.specialLink).toBe(0);
+    expect(sourceLevel.objectTable[859]).toBeUndefined();
+    expect(sourceLevel.freeStaticObjectIndices?.at(-1)).toBe(859);
+  });
+
+  it("does not interpret quantified link bits as an activation chain", () => {
+    const food = object(1, 0xb0, { quantityFlag: true, specialLink: 2 });
+    const useTrigger = object(2, 0x1a2, { flags: 6, specialLink: 3 });
+    const damageTrap = object(3, 0x180, { flags: 1, quality: 10 });
+    const damage: number[] = [];
+    const activation = new ActivationSystem(
+      level(food, useTrigger, damageTrap),
+      new FakeWorld([]),
+      strings(),
+      {
+        showMessage: () => undefined,
+        teleport: () => undefined,
+        damagePlayer: (amount) => damage.push(amount),
+      },
+    );
+
+    expect(activation.notify("use", food)).toBe(false);
+    expect(damage).toEqual([]);
+  });
+
+  it("runs nearby autonomous creature traps and suppresses duplicate spawned mobiles", () => {
+    const mobile = {
+      hitPoints: 10,
+      goal: 8,
+      goalTarget: 0,
+      level: 1,
+      targetZHeight: 0,
+      targetX: 0,
+      targetY: 0,
+      swingChargeIndex: 0,
+      spawnedCritter: false,
+      powerful: false,
+      talkedTo: false,
+      attitude: 0,
+      homeX: 0,
+      homeY: 0,
+      npcHeading: 0,
+      hunger: 0,
+      whoAmI: 0,
+    };
+    const trap = object(300, 0x187, { tileX: 10, tileY: 11, specialLink: 42 });
+    const template = object(42, 0x44, { mobile: { ...mobile }, tileX: -1, tileY: -1 });
+    const blocker = object(43, 0x45, {
+      mobile: { ...mobile, spawnedCritter: true },
+      tileX: 9,
+      tileY: 11,
+    });
+    const testLevel = level(trap, template);
+    const world = new FakeWorld([]);
+    const activation = new ActivationSystem(testLevel, world, strings(), {
+      showMessage: () => undefined,
+      teleport: () => undefined,
+      random: () => 0.99,
+      playerPosition: () => ({ worldX: 10.5, mapY: 11.5 }),
+    });
+
+    expect(activation.runNearbyCreateObjectTraps(10.5, 11.5)).toBe(1);
+    expect(template.mobile?.spawnedCritter).toBe(true);
+    expect(world.created?.itemId).toBe(0x44);
+    testLevel.objects.push(blocker);
+    testLevel.objectTable[blocker.listIndex] = blocker;
+    expect(activation.runNearbyCreateObjectTraps(10.5, 11.5)).toBe(0);
   });
 });

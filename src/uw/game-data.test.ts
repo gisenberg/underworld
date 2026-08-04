@@ -3,11 +3,17 @@ import { describe, expect, it } from "vitest";
 import {
   containerContents,
   formatObjectName,
+  isSourceUndead,
   lookAtObjectText,
   parseCommonObjectProperties,
   parseConversationArchive,
   parseGameStrings,
+  parseObjectProperties,
   simpleObjectName,
+  sourceObjectDescription,
+  sourceBonesIdentityText,
+  sourcePunctuatedLookText,
+  sourceScaledDamage,
 } from "./game-data";
 import { parseLevel, type LevelObject } from "./formats";
 
@@ -61,6 +67,37 @@ describe("original Ultima Underworld gameplay data", () => {
     expect(formatObjectName(strings, object)).toContain("3 ");
   });
 
+  it("builds the source quality, quantity, and appraisal magic description", () => {
+    const strings = parseGameStrings(dataPath("STRINGS.PAK"));
+    const properties = parseCommonObjectProperties(dataPath("COMOBJ.DAT"));
+    const object: LevelObject = {
+      listIndex: 300,
+      itemId: 0,
+      flags: 0,
+      enchanted: false,
+      doorDirection: false,
+      tileX: -1,
+      tileY: -1,
+      x: 0,
+      y: 0,
+      z: 0,
+      heading: 0,
+      next: 0,
+      owner: 0,
+      specialLink: 1,
+      quality: 63,
+      hidden: false,
+      quantityFlag: false,
+    };
+    expect(sourceObjectDescription(strings, properties, object)).toBe("an excellent hand axe");
+    expect(sourceObjectDescription(strings, properties, object, { magical: true })).toBe(
+      "an excellent magical hand axe",
+    );
+    expect(sourceObjectDescription(strings, properties, object, { suffix: " of Accuracy" })).toBe(
+      "an excellent hand axe of Accuracy",
+    );
+  });
+
   it("formats source NPC mood and known-name look text", () => {
     const strings = parseGameStrings(dataPath("STRINGS.PAK"));
     const level = parseLevel(dataPath("LEV.ARK"), 0);
@@ -78,6 +115,111 @@ describe("original Ultima Underworld gameplay data", () => {
     expect(properties.filter((property) => property.canBePickedUp).length).toBeGreaterThan(100);
     expect(properties.filter((property) => property.isContainer).length).toBeGreaterThan(10);
     expect(properties[0]!.mass).toBeGreaterThan(0);
+    expect(properties[0x10]!.stackable).toBe(0);
+    expect(properties[7]!.stackable).toBe(1);
+    expect(properties[10]!.cullingPriority).toBe(15);
+    expect(properties[258]!.cullingPriority).toBe(12);
+    expect(properties[0x14]!.projectileCullingPriority).toBe(9);
+    expect(properties[0x164]).toMatchObject({ isCollisionSurface: true, noCollision: false });
+    expect(properties[0x170]).toMatchObject({ isCollisionSurface: false, noCollision: true });
+  });
+
+  it("decodes the packed mobile loot-spawned flag", () => {
+    const level = parseLevel(dataPath("LEV.ARK"), 1);
+    expect(level.objectTable[254]!.mobile).toMatchObject({ lootSpawned: true, whoAmI: 2 });
+    expect(level.objects.filter((object) => object.mobile?.lootSpawned)).toHaveLength(2);
+    expect(level.objectTable[235]!.mobile).toMatchObject({
+      targetZHeight: 5,
+      targetX: 40,
+      targetY: 5,
+      swingChargeIndex: 0,
+    });
+  });
+
+  it("decodes the exact projectile damage used by UW1 offensive spells", () => {
+    const objectProperties = parseObjectProperties(dataPath("OBJECTS.DAT"));
+    const projectiles = objectProperties.rangedProjectiles;
+    expect(projectiles[7]!.damage).toBe(8);
+    expect(projectiles[5]!.damage).toBe(16);
+    expect(projectiles[4]!.damage).toBe(28);
+    expect(projectiles[6]!.damage).toBe(8);
+    expect(objectProperties.critters[0x45 - 0x40]).toMatchObject({
+      spells: [49, 49, -1],
+      spellPower: 24,
+      caster: true,
+    });
+    expect(objectProperties.critters[0x60 - 0x40]).toMatchObject({
+      spells: [-1, -1, 8],
+      spellPower: 4,
+      caster: false,
+    });
+    expect(objectProperties.critters[0x74 - 0x40]!.poisonDamage).toBe(10);
+  });
+
+  it("decodes the source ANIMO.GR frame ranges from OBJECTS.DAT", () => {
+    const animations = parseObjectProperties(dataPath("OBJECTS.DAT")).animations;
+    expect(animations).toHaveLength(16);
+    expect(animations[0]).toEqual({ type: 0x21, startFrame: 0, frameCount: 5 });
+    expect(animations[2]).toEqual({ type: 0x21, startFrame: 21, frameCount: 5 });
+    expect(animations[11]).toEqual({ type: 0x21, startFrame: 45, frameCount: 5 });
+    expect(animations[13]).toEqual({ type: 0, startFrame: 0, frameCount: 0 });
+  });
+
+  it("applies the source UW1 magic and elemental resistance mask", () => {
+    expect(sourceScaledDamage(20, 0, 3, () => 0)).toBe(20);
+    expect(sourceScaledDamage(20, 1, 3, () => 0)).toBe(0);
+    expect(sourceScaledDamage(20, 1, 3, () => 0.999)).toBe(20);
+    expect(sourceScaledDamage(20, 2, 3, () => 0.4)).toBe(0);
+    expect(sourceScaledDamage(20, 2, 3, () => 0.999)).toBe(20);
+    expect(sourceScaledDamage(20, 0x10, 0x13, () => 0.999)).toBe(0);
+    expect(sourceScaledDamage(20, 3, 3, () => 0.999)).toBe(0);
+  });
+
+  it("uses the COMOBJ.DAT anti-undead damage bit for exact UW1 classification", () => {
+    const properties = parseCommonObjectProperties(dataPath("COMOBJ.DAT"));
+    const undead = Array.from({ length: 64 }, (_, index) => index + 0x40)
+      .filter((itemId) => isSourceUndead(properties, itemId));
+    expect(undead).toEqual([0x4a, 0x61, 0x63, 0x64, 0x65, 0x69, 0x6e, 0x71]);
+    expect(isSourceUndead(properties, 0x40)).toBe(false);
+    expect(isSourceUndead(properties, 0x7f)).toBe(false);
+  });
+
+  it("identifies the owner-tagged Garamon bones and empty grave records", () => {
+    const graveLevel = parseLevel(dataPath("LEV.ARK"), 4);
+    const bonesLevel = parseLevel(dataPath("LEV.ARK"), 7);
+    const bones = bonesLevel.objects.filter((object) =>
+      object.itemId >= 0xc2 && object.itemId <= 0xc6 && object.owner === 62);
+    expect(bones).toHaveLength(1);
+    expect(bones[0]).toMatchObject({ itemId: 0xc6, quantityFlag: true, specialLink: 1 });
+    const grave = graveLevel.objects.find((object) =>
+      object.itemId === 0x165 && object.specialLink === 0x221);
+    expect(grave).toMatchObject({ tileX: 54, tileY: 54 });
+    expect(sourceBonesIdentityText(parseGameStrings(dataPath("STRINGS.PAK")), bones[0]!)).toBeUndefined();
+  });
+
+  it("adds the native owner identity after ordinary bone descriptions", () => {
+    const strings = parseGameStrings(dataPath("STRINGS.PAK"));
+    expect(sourceBonesIdentityText(strings, { itemId: 0xc4, owner: 63, specialLink: 1 })).toBe(
+      "It looks to be that of an adventurer.",
+    );
+    expect(sourceBonesIdentityText(strings, { itemId: 0xc6, owner: 1, specialLink: 1 })).toContain(
+      "They look to be those of",
+    );
+    expect(sourceBonesIdentityText(strings, { itemId: 0xc4, owner: 0, specialLink: 1 })).toBeUndefined();
+    expect(sourcePunctuatedLookText("You see a key\nThe handle is worn.")).toBe(
+      "You see a key.\nThe handle is worn.",
+    );
+  });
+
+  it("retains the exact UW1 pole identities and use-result strings", () => {
+    const strings = parseGameStrings(dataPath("STRINGS.PAK"));
+    expect(strings.get(4, 0xd8)).toBe("a_pole");
+    expect(strings.get(4, 0xe7)).toBe("the_Key of Infinity");
+    expect(strings.get(1, 157)).toBe("Using the pole you trigger the switch.\n");
+    expect(strings.get(1, 158)).toBe("The pole cannot be used on that.\n");
+    const counts = Array.from({ length: 9 }, (_, index) =>
+      parseLevel(dataPath("LEV.ARK"), index).objects.filter((object) => object.itemId === 0xd8).length);
+    expect(counts).toEqual([3, 0, 0, 0, 0, 1, 0, 0, 0]);
   });
 
   it("follows native container link and item-next chains", () => {

@@ -1,6 +1,11 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { parsePaletteLighting, vanillaSquareRoot } from "./lighting";
+import {
+  parsePaletteLighting,
+  sourceTileDistanceBand,
+  sourceTransferColourIndex,
+  vanillaSquareRoot,
+} from "./lighting";
 
 describe("UW1 palette lighting", () => {
   it("decodes the exact source mappings and eight distance profiles", () => {
@@ -8,10 +13,18 @@ describe("UW1 palette lighting", () => {
       new Uint8Array(readFileSync("original/UW/DATA/LIGHT.DAT")),
       new Uint8Array(readFileSync("original/UW/DATA/SHADES.DAT")),
       new Uint8Array(readFileSync("original/UW/DATA/MONO.DAT")),
+      new Uint8Array(readFileSync("original/UW/DATA/XFER.DAT")),
     );
     expect(lighting.mappings.slice(0, 256)).toEqual(Uint8Array.from({ length: 256 }, (_, index) => index));
     expect(lighting.profiles).toHaveLength(8);
     expect(lighting.monochromeMappings).toHaveLength(4096);
+    expect(lighting.transferMappings).toHaveLength(1536);
+    expect(sourceTransferColourIndex(lighting.transferMappings, 0xfb, 0)).toBe(0xf1);
+    expect(sourceTransferColourIndex(lighting.transferMappings, 0xfc, 0)).toBe(0x9e);
+    expect(sourceTransferColourIndex(lighting.transferMappings, 0xfd, 0)).toBe(0xbe);
+    expect(sourceTransferColourIndex(lighting.transferMappings, 0xfe, 0)).toBe(0xdd);
+    expect(sourceTransferColourIndex(lighting.transferMappings, 0xff, 0)).toBe(0xcf);
+    expect(sourceTransferColourIndex(lighting.transferMappings, 0x80, 0)).toBe(0x80);
     expect(lighting.profiles[0]).toMatchObject({
       shading: 56,
       startingLevel: 5,
@@ -26,5 +39,12 @@ describe("UW1 palette lighting", () => {
   it("matches the original five-iteration integer square-root edge case", () => {
     expect(vanillaSquareRoot(8)).toBe(3);
     expect(vanillaSquareRoot(128)).toBe(11);
+  });
+
+  it("assigns one source distance band to every sample in a dungeon tile", () => {
+    expect(sourceTileDistanceBand(10.1, -21.9, 10.9, -21.1)).toBe(0);
+    expect(sourceTileDistanceBand(10.1, -21.9, 11.1, -21.1)).toBe(1);
+    expect(sourceTileDistanceBand(10.1, -21.9, 12.1, -19.9)).toBe(3);
+    expect(sourceTileDistanceBand(0.5, -0.5, 40.5, -40.5)).toBe(15);
   });
 });

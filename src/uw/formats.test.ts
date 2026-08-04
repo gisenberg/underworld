@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   MAP_SIZE,
   TileType,
+  allocateLevelObjectIndex,
   expandIndexedPixels,
   parseArchiveBlocks,
   parseLevel,
@@ -12,6 +13,8 @@ import {
   parseGraphicArchive,
   parseTextureArchive,
   parseWeaponGraphicArchive,
+  registerLevelObject,
+  releaseLevelObject,
 } from "./formats";
 
 const dataPath = (name: string): Uint8Array => new Uint8Array(readFileSync(`original/UW/DATA/${name}`));
@@ -31,7 +34,7 @@ describe("original Ultima Underworld binary formats", () => {
   it("expands the first VGA palette without losing 6-bit precision", () => {
     const palette = parsePalette(dataPath("PALS.DAT"));
     expect(palette).toHaveLength(1024);
-    expect(Array.from(palette.slice(0, 12))).toEqual([0, 0, 4, 0, 0, 0, 0, 255, 252, 148, 252, 255]);
+    expect(Array.from(palette.slice(0, 12))).toEqual([0, 0, 4, 0, 0, 0, 0, 255, 255, 150, 255, 255]);
   });
 
   it("decodes all wall and floor texture records", () => {
@@ -115,6 +118,39 @@ describe("original Ultima Underworld binary formats", () => {
         expect(object.mobile).toBeDefined();
       }
     }
+  });
+
+  it("preserves the complete packed source mobile scheduler and animation state", () => {
+    const level = parseLevel(dataPath("LEV.ARK"), 0);
+    expect(level.objectTable[240]!.mobile).toMatchObject({
+      projectileHeading: 0,
+      nextFrame: 14,
+      tileState: 0,
+      active: false,
+      animationFrame: 1,
+      projectileSourceId: 0,
+      projectileSpeed: 6,
+      projectilePitch: 16,
+      animation: 32,
+    });
+  });
+
+  it("allocates and releases object records through the serialized source free stacks", () => {
+    const level = parseLevel(dataPath("LEV.ARK"), 0);
+    expect(level.freeMobileObjectIndices).toHaveLength(197);
+    expect(level.freeStaticObjectIndices).toHaveLength(289);
+    expect(level.freeMobileObjectIndices?.at(-1)).toBe(198);
+    expect(level.freeStaticObjectIndices?.at(-1)).toBe(546);
+
+    expect(allocateLevelObjectIndex(level, true)).toBe(198);
+    const staticIndex = allocateLevelObjectIndex(level, false);
+    expect(staticIndex).toBe(546);
+    const object = { ...level.objectTable[staticIndex!]!, listIndex: staticIndex! };
+    registerLevelObject(level, object, true);
+    expect(level.objectTable[staticIndex!]).toBe(object);
+    releaseLevelObject(level, object);
+    expect(level.objectTable[staticIndex!]).toBeUndefined();
+    expect(allocateLevelObjectIndex(level, false)).toBe(staticIndex);
   });
 
   it("decodes the complete object graphics archive", () => {

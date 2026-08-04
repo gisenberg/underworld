@@ -2,18 +2,59 @@ import * as THREE from "three";
 import { ActivationSystem } from "./activation";
 import { renderAutomapIndices } from "./automap";
 import type { GameAssets } from "./assets";
-import { bitmapTextWidth, drawBitmapText } from "./bitmap-font";
-import { chargeDamage, damageRoll, flankingBonus } from "./combat";
+import { bitmapTextWidth, drawBitmapText, postBitmapMessage } from "./bitmap-font";
+import {
+  SkillRollResult,
+  flankingBonus,
+  skillRoll,
+  sourcePlayerMeleeAttackScore,
+  sourcePlayerMeleeDamage,
+  sourcePlayerMeleeMaximumDamage,
+} from "./combat";
 import {
   ConversationSession,
   createConversationStorage,
+  type ConversationPlayerUpdate,
   type ConversationServices,
 } from "./conversation";
-import { expandIndexedPixels, type GraphicFrame, type LevelObject } from "./formats";
+import {
+  applySourceEquipmentEnchantment,
+  captureSourceObjectMagic,
+  decodeObjectSpell,
+  emptySourceEquipmentEffects,
+  isBrokenWand,
+  isPotion,
+  isSourceObjectCursed,
+  isWorkingWand,
+  migrateInventorySourceObjects,
+  sourceEnchantmentSuffix,
+  sourceArmourEnchantmentBonuses,
+  sourceWeaponEnchantmentBonus,
+  spendWandCharge,
+  type DecodedObjectSpell,
+  type SourceEquipmentEffects,
+} from "./enchantment";
+import {
+  HEIGHT_SCALE,
+  TileType,
+  allocateLevelObjectIndex,
+  expandIndexedPixels,
+  registerLevelObject,
+  releaseLevelObject,
+  tileAt,
+  type GraphicFrame,
+  type Level,
+  type LevelObject,
+} from "./formats";
 import {
   containerContents,
+  isSourceUndead,
   lookAtObjectText,
   objectNoun,
+  sourceObjectDescription,
+  sourceBonesIdentityText,
+  sourcePunctuatedLookText,
+  sourceScaledDamage,
 } from "./game-data";
 import {
   PlayerInventory,
@@ -23,13 +64,319 @@ import {
   type InventorySnapshot,
   type InventoryResult,
 } from "./inventory";
-import { WorldObjects } from "./objects";
-import type { PlayerStatus } from "./player";
-import { UW1_SPELLS, preparedSpell, spellCastResult, type SpellDefinition } from "./spells";
+import {
+  WorldObjects,
+  sourceClosestNpcMeleeStrike,
+  sourceCritterLootDrops,
+  sourceBodyPartHit,
+  sourceMeleeImpactSound,
+  sourceObjectUsesQuantity,
+  sourceSpellPlacement,
+} from "./objects";
+import {
+  SOURCE_PLAYER_STATUS_TICK_SECONDS,
+  type PlayerStatus,
+  type SourceBedrollSleepResult,
+} from "./player";
+import {
+  repairDifficultyIndex,
+  repairDurationSeconds,
+  repairObjectSkillCheck,
+  sourceObjectDurability,
+} from "./repair";
+import {
+  UW1_SPELLS,
+  preparedSpell,
+  sourceBackfireCurseDice,
+  sourceRunicSpellDuration,
+  sourceSpellDurationFromMinor,
+  spellCastResult,
+  type SpellDefinition,
+} from "./spells";
+import { sourceRandomMask, sourceRandomModulo, type SourceRandomFunction } from "./rng";
 
 export type InteractionMode = "default" | "talk" | "look" | "pickup" | "use" | "attack";
 export type PanelMode = "inventory" | "stats" | "runes";
-type CommandMenu = "actions" | "options" | "quit" | "music" | "sound" | "details";
+type CommandMenu = "actions" | "options" | "save" | "restore" | "quit" | "music" | "sound" | "details";
+
+export function sourceCanOpenOptions(
+  heldObject: LevelObject | undefined,
+  actionPending = false,
+  levelIndex = -1,
+): boolean {
+  return sourceOptionsBlockStringIndex(heldObject, actionPending, levelIndex) === undefined;
+}
+
+export function sourceOptionsBlockStringIndex(
+  heldObject: LevelObject | undefined,
+  actionPending: boolean,
+  levelIndex: number,
+): number | undefined {
+  let stringIndex = heldObject !== undefined || actionPending ? 0xa0 : undefined;
+  if (levelIndex === 8) stringIndex = 0x9f;
+  return stringIndex;
+}
+
+export function sourceCanDrawWeapon(swimCounter: number): boolean {
+  return (swimCounter & 0xff) === 0;
+}
+
+export function sourceDeepWaterPutsAwayWeapon(
+  previousSwimCounter: number,
+  swimCounter: number,
+): boolean {
+  return (swimCounter & 0xff) === 0x60 && (previousSwimCounter & 0xff) !== 0x60;
+}
+
+type InventoryHit =
+  | { kind: "equipment"; slot: EquipmentSlot }
+  | { kind: "slot"; index: number };
+
+export function sourceLockpickAttempt(
+  pickLockSkill: number,
+  dexterity: number,
+  lockHeight: number,
+  random: () => number = Math.random,
+): "success" | "failure" | "break" {
+  const result = skillRoll(pickLockSkill + 1, lockHeight * 3, random);
+  if (lockHeight < 0x0e &&
+    (result === SkillRollResult.Success || result === SkillRollResult.CriticalSuccess)) return "success";
+  if (result !== SkillRollResult.CriticalFailure) return "failure";
+  const breakCheck = skillRoll(dexterity, 20, random);
+  return breakCheck === SkillRollResult.CriticalFailure || breakCheck === SkillRollResult.Failure
+    ? "break"
+    : "failure";
+}
+
+export function sourceRotwormStewIngredients(contents: readonly LevelObject[]): boolean {
+  if (contents.length !== 3) return false;
+  const required = new Set([0xb8, 0xbe, 0xd9]);
+  return contents.every((object) =>
+    required.delete(object.itemId) && inventoryObjectQuantity(object) === 1,
+  ) && required.size === 0;
+}
+
+export function sourceReadableCutsceneNumber(object: LevelObject): number | undefined {
+  return !object.enchanted && object.flags !== 0
+    ? 0x100 + (object.specialLink & 0x1ff)
+    : undefined;
+}
+
+export function isSourceKeyItemId(itemId: number): boolean {
+  return itemId === 0x100 || (itemId >= 0x102 && itemId <= 0x10e);
+}
+
+export function sourceExplicitKeyAction(
+  keyOwner: number,
+  lock: LevelObject | undefined,
+  door: boolean,
+  doorOpen: boolean,
+): "already-open" | "no-lock" | "wrong-key" | "unlock" | "unlock-open" | "lock" {
+  if (door && doorOpen) return "already-open";
+  if (!lock) return "no-lock";
+  if (door && (lock.specialLink & 0x3f) !== keyOwner) return "wrong-key";
+  if ((lock.flags & 1) !== 0) return door ? "unlock-open" : "unlock";
+  return "lock";
+}
+
+export function isSourceSpikedDoor(object: LevelObject): boolean {
+  return object.itemId >= 0x140 && object.itemId <= 0x14f && (object.owner & 1) !== 0;
+}
+
+export function sourceGlowingRockRecipient(
+  inventory: readonly LevelObject[],
+  hand: LevelObject | undefined,
+): LevelObject | undefined {
+  return inventory.find((object) => object.itemId === 0x129) ?? hand;
+}
+
+export function sourceObjectAllowsUseSpell(itemId: number): boolean {
+  const majorClass = itemId >> 6;
+  return majorClass === 2 || majorClass === 3 || majorClass === 4;
+}
+
+export function sourceHeadFoodEffect(
+  itemId: number,
+): { nutrition: number; stringIndex: number } | "normal-use" | undefined {
+  if (itemId >= 0xb0 && itemId <= 0xbf) return "normal-use";
+  if (itemId === 0x92) return { nutrition: 0, stringIndex: 230 };
+  if (itemId === 0xce) return { nutrition: 4, stringIndex: 236 };
+  if (itemId === 0xcf) return { nutrition: 23, stringIndex: 233 };
+  if (itemId === 0xd9) return { nutrition: 4, stringIndex: 234 };
+  if (itemId === 0x11b) return { nutrition: 64, stringIndex: 235 };
+  if (itemId === 0x125) return { nutrition: 0, stringIndex: 229 };
+  return undefined;
+}
+
+export function sourceInventorySlotCommand(
+  mode: InteractionMode,
+  mouseButton: number,
+): "look" | "use" {
+  if (mouseButton === 2 && mode !== "use") return "look";
+  return "use";
+}
+
+export function sourceEquippedSlotTogglesWeapon(itemId: number | undefined): boolean {
+  return itemId === undefined || itemId < 0x10 || [0x18, 0x19, 0x1a, 0x1f].includes(itemId);
+}
+
+export function sourceRangedReleaseSound(itemId: number): number | undefined {
+  return itemId === 0x19 || itemId === 0x1a ? 9 : undefined;
+}
+
+export function sourcePlayerQuietness(sneakSkill: number): number {
+  return Math.max(0, 13 - Math.floor(sneakSkill / 3));
+}
+
+export function sourcePlayerVisibility(sneakSkill: number): number {
+  return Math.max(0, 15 - Math.floor(sneakSkill / 5));
+}
+
+export function sourcePlayerMovementQuietness(
+  baseQuietness: number,
+  motionRatio: number,
+  tileStateActive: boolean,
+  specialMovement = false,
+): number {
+  let quietness = specialMovement
+    ? baseQuietness + 4
+    : motionRatio > 0
+      ? baseQuietness + Math.trunc(motionRatio * 10) - 5
+      : 0;
+  if (tileStateActive) quietness += 4;
+  return THREE.MathUtils.clamp(quietness, 0, 15);
+}
+
+export function sourceAttackStrikeForScreenY(screenY = 0): 0 | 1 | 2 {
+  const row = sourceAttackRowForScreenY(screenY);
+  return [2, 0, 1][row] as 0 | 1 | 2;
+}
+
+export function sourceAttackRowForScreenY(screenY = 0): 0 | 1 | 2 {
+  return THREE.MathUtils.clamp(Math.floor((1 - screenY) * 1.5), 0, 2) as 0 | 1 | 2;
+}
+
+export function sourceAttackSegmentForScreenPoint(screenX = 0, screenY = 0): number {
+  const column = THREE.MathUtils.clamp(Math.floor((screenX + 1) * 1.5), 0, 2);
+  return 1 + column + sourceAttackRowForScreenY(screenY) * 3;
+}
+
+export function sourceTextureLookStringIndex(
+  kind: "wall" | "floor" | "ceiling",
+  textureIndex: number,
+): number {
+  if (kind === "wall") return textureIndex & 0x1ff;
+  return THREE.MathUtils.clamp(0x1fe - textureIndex, 0, 0x1ff);
+}
+
+export function sourceBridgeLookStringIndex(
+  flags: number,
+  floorTextureMap: readonly number[],
+): number | undefined {
+  if ((flags & 7) < 2) return undefined;
+  const textureIndex = floorTextureMap[(flags & 7) - 2] ?? floorTextureMap[0] ?? 0;
+  return sourceTextureLookStringIndex("floor", textureIndex);
+}
+
+export function sourceBonesUseResult(
+  bones: Pick<LevelObject, "owner">,
+  target: Pick<LevelObject, "itemId" | "quantityFlag" | "specialLink">,
+): "no-effect" | "ordinary-buried" | "garamon-wrong-grave" | "garamon-buried" {
+  if (target.itemId !== 0x165) return "no-effect";
+  if (bones.owner !== 62) return "ordinary-buried";
+  if (
+    target.quantityFlag &&
+    (target.specialLink & 0x200) !== 0 &&
+    (target.specialLink & 0x1ff) === 0x21
+  ) return "garamon-buried";
+  return "garamon-wrong-grave";
+}
+
+export function sourceGronkDoorOpenState(action: number, currentlyOpen: boolean): boolean | undefined {
+  if (action === 0) return true;
+  if (action === 1) return false;
+  if (action === 2) return !currentlyOpen;
+  return undefined;
+}
+
+export function sourceRaceAttitudeApplies(
+  talker: LevelObject,
+  candidate: LevelObject,
+  radius: number,
+  race: number,
+  candidateCategory: number | undefined,
+): boolean {
+  if (!talker.mobile || !candidate.mobile) return false;
+  if (candidate.itemId !== talker.itemId || candidate.mobile.active === true) return false;
+  if (candidateCategory !== race) return false;
+  const minimumX = Math.max(1, talker.mobile.homeX - radius);
+  const minimumY = Math.max(1, talker.mobile.homeY - radius);
+  const maximumX = Math.min(63, talker.mobile.homeX + radius);
+  const maximumY = Math.min(63, talker.mobile.homeY + radius);
+  return candidate.tileX >= minimumX && candidate.tileX <= maximumX &&
+    candidate.tileY >= minimumY && candidate.tileY <= maximumY;
+}
+
+export function sourceConversationStackTarget(
+  created: LevelObject,
+  inventory: readonly LevelObject[],
+): LevelObject | undefined {
+  if (!created.quantityFlag || (created.specialLink & 0x200) !== 0) return undefined;
+  return inventory.find((candidate) =>
+    candidate.quantityFlag &&
+    (candidate.specialLink & 0x200) === 0 &&
+    candidate.itemId === created.itemId &&
+    candidate.specialLink + created.specialLink < 0x3e7
+  );
+}
+
+export function spillSourceWorldContainer(
+  level: Level,
+  container: LevelObject,
+  drop: (object: LevelObject, worldX: number, mapY: number) => boolean,
+  activateUse: () => void,
+  random: () => number = Math.random,
+  ignoreLocks = false,
+): { locked: boolean; spilled: number } {
+  const chain: LevelObject[] = [];
+  const visited = new Set<number>();
+  let link = container.specialLink;
+  while (link > 0 && link < level.objectTable.length && !visited.has(link)) {
+    visited.add(link);
+    const object = level.objectTable[link];
+    if (!object) break;
+    chain.push(object);
+    link = object.next;
+  }
+  if (!ignoreLocks && chain.some((object) => object.itemId === 0x10f && (object.flags & 1) !== 0)) {
+    return { locked: true, spilled: 0 };
+  }
+
+  const intrinsicSpells = chain.filter((object) => object.itemId === 0x120);
+  container.specialLink = 0;
+  let spilled = 0;
+  for (const object of chain) {
+    if (object.itemId === 0x10f || object.itemId === 0x120) continue;
+    if (object.itemId >= 0x1a0 && object.itemId <= 0x1bf) {
+      container.specialLink = object.listIndex;
+      activateUse();
+      container.specialLink = 0;
+      continue;
+    }
+    const localX = Math.min(7, sourceRandomModulo(random, 8));
+    const localY = Math.min(7, sourceRandomModulo(random, 8));
+    object.owner = 0;
+    if (drop(object, container.tileX + (localX + 0.5) / 8, container.tileY + (localY + 0.5) / 8)) {
+      spilled += 1;
+    }
+  }
+  container.specialLink = intrinsicSpells[0]?.listIndex ?? 0;
+  for (let index = 0; index < intrinsicSpells.length; index += 1) {
+    intrinsicSpells[index]!.next = intrinsicSpells[index + 1]?.listIndex ?? 0;
+  }
+  if (container.itemId >= 0x80 && container.itemId <= 0x8b) container.itemId |= 1;
+  return { locked: false, spilled };
+}
 
 const BUTTON_HIT_AREAS: Array<{ mode: InteractionMode; top: number; bottom: number }> = [
   { mode: "talk", top: 27, bottom: 44 },
@@ -75,10 +422,12 @@ const COMPASS_INDICATOR_CENTERS: ReadonlyArray<readonly [number, number]> = [
 ];
 const FLASK_SLICE_Y = [26, 24, 22, 20, 18, 16, 15, 14, 13, 11, 9, 7, 5] as const;
 const SPELL_EFFECT_ICON = new Map<string, number>([
-  ["slow-fall", 1], ["levitate", 2], ["fly", 4], ["stealth", 6], ["conceal", 7],
+  ["leap", 0], ["slow-fall", 1], ["levitate", 2], ["water-walk", 3], ["fly", 4],
+  ["stealth", 6], ["conceal", 7],
   ["invisibility", 8], ["missile-protection", 9], ["resist-fire", 10], ["freeze-time", 11],
   ["roaming-sight", 12], ["speed", 13], ["telekinesis", 14], ["resist-blows", 15],
-  ["light", 17], ["iron-flesh", 18], ["night-vision", 19], ["daylight", 20],
+  ["thick-skin", 16], ["light", 17], ["iron-flesh", 18], ["night-vision", 19],
+  ["daylight", 20],
 ]);
 
 export interface InteractionCallbacks {
@@ -86,25 +435,64 @@ export interface InteractionCallbacks {
   lightChanged(brightness: number, monochrome?: boolean): void;
   worldChanged(): void;
   conversationChanged?(active: boolean): void;
+  conversationPlayerUpdate?(update: ConversationPlayerUpdate): void;
   playerSkillChanged?(skill: number, value: number): number;
+  spendTrainingPoint?(): boolean;
   spendMana?(amount: number): boolean;
   healPlayer?(amount: number): void;
   curePoison?(): void;
+  poisonPlayer?(strength?: number): void;
+  cursePlayer?(diceCount: number): void;
+  flashViewport?(paletteIndex: number, durationSeconds: number): void;
+  restoreMana?(factor: number): void;
   damagePlayer?(amount: number): void;
+  setPlayerVitality?(value: number): void;
+  grantExperience?(amount: number): void;
   applyPlayerSpellEffect?(effect: string, duration: number): void;
   mapChanged?(active: boolean): void;
   requestMapLevel?(levelIndex: number): Promise<GameAssets>;
-  playerMapPosition?(): { worldX: number; mapY: number; levelIndex: number };
-  saveGame?(): void;
-  restoreGame?(): void;
+  playerMapPosition?(): { worldX: number; mapY: number; height?: number; levelIndex: number };
+  saveGame?(slot: number): void;
+  restoreGame?(slot: number): void;
+  saveNames?(): readonly (string | undefined)[];
   audioChanged?(musicEnabled: boolean, soundEnabled: boolean): void;
+  modeChanged?(mode: InteractionMode): void;
+  playSound?(soundId: number, velocityOffset?: number): void;
+  playInstrumentNote?(itemId: number, digit: number): void;
   detailChanged?(detailLevel: number): void;
+  advanceTime?(seconds: number): void;
+  playRepairCutscene?(): Promise<void>;
+  playSourceCutscene?(cutsceneNumber: number): Promise<void>;
+  gateTravel?(levelIndex: number): void;
+  showGrave?(stringLink: number): Promise<void>;
+  showSourceStill?(cutsceneFileNumber: number, frameNumber: number): Promise<void>;
+  sleepWithBedroll?(): SourceBedrollSleepResult | "unsafe-terrain" | "enemies-nearby";
+  shakeScreen?(sourceTicks: number): void;
+  tybalManaChanged?(mode: "enter" | "exit" | "destroy"): void;
+  launchIntoVoid?(): void;
+  playerProjectileCameraAdjustment?(launcherHeight: number): number;
+  playerProjectileDirection?(): THREE.Vector3;
+  playerSwimCounter?(): number;
+  worldSurfaceTarget?(
+    screenPoint: THREE.Vector2 | undefined,
+    maximumDistance: number,
+  ): {
+    kind: "wall" | "floor" | "ceiling";
+    textureIndex: number;
+    distance: number;
+    worldX?: number;
+    mapY?: number;
+    height?: number;
+  } | undefined;
+  random?(): number;
+  reseedRandom?(seed: number): void;
   quitGame?(): void;
 }
 
 export interface InteractionSnapshot {
   inventory: InventorySnapshot;
   knownRunes: boolean[];
+  activeRunes?: number[];
   activeSpellEffects: Array<[string, number]>;
   panelMode: PanelMode;
   musicEnabled: boolean;
@@ -113,6 +501,13 @@ export interface InteractionSnapshot {
   conversationGlobals: Array<[number, number[]]>;
   questFlags: number[];
   trapFlags: number[];
+  incenseCounter?: number;
+  gotCupOfWonder?: boolean;
+  silverTreeLevel?: number;
+  gotKeyOfTruth?: boolean;
+  moonstoneLevel?: number;
+  garamonBuried?: boolean;
+  tybalOrbDestroyed?: boolean;
 }
 
 const EQUIPMENT_HIT_AREAS: Array<{
@@ -149,33 +544,455 @@ const EQUIPMENT_DRAW_POSITIONS: Record<EquipmentSlot, { x: number; y: number }> 
   head: { x: 267, y: 10 },
 };
 
+const SOURCE_MAGIC_EQUIPMENT_SLOTS = [
+  "head", "chest", "hands", "legs", "feet", "leftFinger", "rightFinger",
+] as const satisfies readonly EquipmentSlot[];
+
+export function weaponFrameForHandedness(frame: number, handedness: number): number {
+  return frame + (handedness === 0 ? 112 : 0);
+}
+
+export function sourceLeechVitality(
+  vitality: number,
+  random: () => number = Math.random,
+): number {
+  const damage = 2 + sourceRandomModulo(random, 8) + sourceRandomModulo(random, 8);
+  return Math.max(3, vitality - damage);
+}
+
+export function sourceDiceRoll(
+  count: number,
+  sides: number,
+  random: () => number = Math.random,
+): number {
+  let total = 0;
+  for (let roll = 0; roll < count; roll += 1) {
+    total += 1 + sourceRandomModulo(random, sides);
+  }
+  return total;
+}
+
+export function sourceObjectSpellDefinition(
+  spell: DecodedObjectSpell,
+): SpellDefinition | undefined {
+  if (spell.kind !== "runic") return undefined;
+  const objectOnlyDuration = spell.index === 5
+    ? { name: "Leap", effect: "leap" }
+    : spell.index === 17
+      ? { name: "Thick Skin", effect: "thick-skin" }
+      : spell.index === 18
+        ? { name: "Water Walk", effect: "water-walk" }
+        : undefined;
+  if (objectOnlyDuration) {
+    return {
+      ...objectOnlyDuration,
+      words: "",
+      runes: [],
+      circle: 0,
+      target: "duration",
+    };
+  }
+  if (spell.index === 49) {
+    return {
+      name: "Acid",
+      words: "",
+      runes: [],
+      circle: 0,
+      target: "target",
+      effect: "acid",
+    };
+  }
+  const effectAlias = spell.index === 15
+    ? "lightning"
+    : spell.index === 22
+      ? "resist-fire"
+      : undefined;
+  return effectAlias
+    ? UW1_SPELLS.find((candidate) => candidate.effect === effectAlias)
+    : UW1_SPELLS.find((candidate) => candidate.name === spell.name);
+}
+
+export function sourceMagicObjectCastTiming(
+  elapsedGameSeconds: number,
+  nextCastTime: number,
+): { cast: boolean; nextCastTime: number } {
+  if (elapsedGameSeconds < nextCastTime) return { cast: false, nextCastTime };
+  return { cast: true, nextCastTime: elapsedGameSeconds + 0x2fd / 0x400 };
+}
+
+export function sourceLightQualityDecrement(
+  elapsedUpdateCount: number,
+  sourceUpdateCounter: number,
+  duration: number,
+): number {
+  const divisor = Math.max(0, Math.floor(duration));
+  if (divisor === 0) return 0;
+  let decrement = Math.floor(sourceUpdateCounter) % divisor === 0 ? 1 : 0;
+  const elapsed = Math.max(0, Math.floor(elapsedUpdateCount));
+  if (elapsed > 1) decrement += Math.floor(elapsed / divisor);
+  return decrement;
+}
+
+export const SOURCE_HALLUCINATION_DURATION = 3 * SOURCE_PLAYER_STATUS_TICK_SECONDS;
+
+export function sourceMaintainedSpellCount(effects: Iterable<string>): number {
+  return [...effects].filter((effect) => effect !== "hallucination").length;
+}
+
+export function sourceSpellStabilityStringIndex(remaining: number): 0x89 | 0x8a | 0x8b {
+  const stability = Math.ceil(Math.max(0, remaining) / SOURCE_PLAYER_STATUS_TICK_SECONDS);
+  return stability <= 2 ? 0x89 : stability <= 0x0a ? 0x8a : 0x8b;
+}
+
+export function sourceRockHammerFragment(
+  itemId: number,
+  random: () => number = Math.random,
+): { itemId: number; quantity: number } | undefined {
+  if (itemId < 0x153 || itemId > 0x156) return undefined;
+  const fragmentId = itemId + 1;
+  return fragmentId > 0x156
+    ? { itemId: 0x10, quantity: 3 + sourceRandomModulo(random, 6) }
+    : { itemId: fragmentId, quantity: 1 };
+}
+
+export function sourceIncenseVision(
+  counter: number,
+  random: () => number = Math.random,
+): { counter: number; cutsceneNumber: number } {
+  let vision = sourceRandomModulo(random, 3);
+  const nextCounter = Math.max(0, Math.min(3, Math.floor(counter))) + (counter < 3 ? 1 : 0);
+  if (counter < 3) vision = 3 - nextCounter;
+  return { counter: nextCounter, cutsceneNumber: 0x0b + vision };
+}
+
+export function sourceCupOfWonderPuzzle(
+  instrumentItemId: number,
+  notes: string,
+  levelIndex: number,
+  tileX: number,
+  tileY: number,
+  alreadyFound: boolean,
+): boolean {
+  return instrumentItemId === 0x124 &&
+    notes === "354237875" &&
+    levelIndex === 2 &&
+    tileX >= 23 && tileX <= 27 &&
+    tileY >= 43 && tileY <= 45 &&
+    !alreadyFound;
+}
+
+export function sourceFishingResult(
+  isWater: boolean,
+  playerHeight: number,
+  floorHeight: number,
+  random: () => number = Math.random,
+): "cannot-fish" | "caught" | "no-luck" {
+  if (!isWater || playerHeight < floorHeight - 2) return "cannot-fish";
+  return sourceRandomModulo(random, 5) === 0 ? "caught" : "no-luck";
+}
+
+export function isSourcePoleSwitch(itemId: number, worldObject: boolean): boolean {
+  return worldObject && itemId >= 0x170 && itemId <= 0x17f;
+}
+
+export function sourceCanReachObject(
+  object: LevelObject,
+  player: { worldX: number; mapY: number; height: number },
+  useDistance: number,
+  swimCounter = 0,
+  usingPole = false,
+): boolean {
+  if (useDistance === 0) return true;
+  const playerRawX = Math.floor(player.worldX * 8);
+  const playerRawY = Math.floor(player.mapY * 8);
+  const objectRawX = object.tileX * 8 + object.x;
+  const objectRawY = object.tileY * 8 + object.y;
+  const deltaX = objectRawX - playerRawX;
+  const deltaY = objectRawY - playerRawY;
+  if (deltaX * deltaX + deltaY * deltaY > useDistance) return false;
+  const counter = swimCounter & 0xff;
+  const playerRawZ = Math.round(player.height / HEIGHT_SCALE);
+  const submergedAdjustment = counter > 0x50 ? counter >> 3 : 0;
+  const heightDifference = playerRawZ - object.z - submergedAdjustment;
+  const reachScale = usingPole ? 2 : 1;
+  return heightDifference <= reachScale * 0x0c && heightDifference >= reachScale * -0x18;
+}
+
+export function sourceSpellTargetingCursor(definition: SpellDefinition): 9 | 10 | undefined {
+  if (definition.target !== "target") return undefined;
+  return ["magic-arrow", "lightning", "fireball", "acid"].includes(definition.effect) ? 9 : 10;
+}
+
+export function sourceSpellManaTiming(
+  definition: SpellDefinition,
+  result: "success" | "failure" | "backfire",
+): "none" | "immediate" | "release" {
+  if (result === "failure") return "none";
+  return result === "success" && sourceSpellTargetingCursor(definition) === 9
+    ? "release"
+    : "immediate";
+}
+
+export function sourcePlayerMagicAllowed(levelIndex: number, tileMagicDisabled: boolean): boolean {
+  return levelIndex !== 8 && !tileMagicDisabled;
+}
+
+export function sourceOpenSpellStringIndex(unlocked: boolean): 270 | 271 {
+  return unlocked ? 270 : 271;
+}
+
+export function sourceNameEnchantmentIdentifies(itemId: number, renderType: number): boolean {
+  const objectClass = (itemId >> 6) & 7;
+  return objectClass !== 1 && objectClass !== 5 && (renderType & 3) !== 2;
+}
+
+export function sourceDetectMonsterReports(
+  detections: readonly number[],
+  random: () => number = Math.random,
+): Array<{ direction: number; count: number }> {
+  const maximum = Math.max(0, ...detections.slice(0, 8));
+  if (maximum === 0) return [];
+  const primaryDirection = detections.indexOf(maximum);
+  const reports = [{ direction: primaryDirection, count: maximum }];
+  const secondaryThreshold = Math.min(maximum, 3);
+  const start = sourceRandomMask(random, 7);
+  for (let offset = 0; offset < 8; offset += 1) {
+    const direction = (start + offset) & 7;
+    const count = detections[direction] ?? 0;
+    if (direction !== primaryDirection && count > secondaryThreshold) {
+      reports.push({ direction, count });
+      break;
+    }
+  }
+  return reports;
+}
+
+export function sourceManualSpellCancellation(
+  effect: string,
+  remaining: number,
+): { effect: string; remaining: number } | undefined {
+  if (effect !== "fly" && effect !== "levitate") return undefined;
+  return { effect: "slow-fall", remaining };
+}
+
+export function sourcePromptedTargetClick(hasTarget: boolean): "apply" | "cancel" {
+  return hasTarget ? "apply" : "cancel";
+}
+
+export function sourceAttitudeSpellTransition(
+  effect: "fear" | "paralyze" | "ally" | "confusion",
+  mobile: { goal: number; goalTarget: number; attitude: number; allied?: boolean },
+  affected: boolean,
+): boolean {
+  if (!affected) return false;
+  if (effect === "fear") {
+    mobile.goal = 6;
+    mobile.goalTarget = 1;
+  } else if (effect === "paralyze") {
+    mobile.goal = 7;
+    mobile.goalTarget = 1;
+    mobile.attitude = 1;
+  } else if (effect === "confusion") {
+    mobile.goal = 2;
+    mobile.goalTarget = 1;
+    mobile.attitude = 1;
+  } else {
+    if (!mobile.allied) {
+      mobile.goal = 2;
+      mobile.goalTarget = 0;
+    }
+    mobile.allied = true;
+    mobile.attitude = 3;
+  }
+  return true;
+}
+
+export function sourceFlameWindTiles(
+  worldX: number,
+  mapY: number,
+  directionX: number,
+  directionZ: number,
+): Array<{ tileX: number; tileY: number }> {
+  const tileX = Math.floor(worldX + directionX * 4);
+  const tileY = Math.floor(mapY - directionZ * 4);
+  return [
+    { tileX, tileY },
+    { tileX: tileX + 1, tileY },
+    { tileX: tileX - 1, tileY },
+    { tileX, tileY: tileY + 1 },
+    { tileX, tileY: tileY - 1 },
+  ];
+}
+
+export function applySourceUw1DeathQuestFlags(questFlags: Uint16Array, whoAmI: number): void {
+  if (whoAmI === 0x18) questFlags[6] = 1;
+  else if (whoAmI === 0x1b) questFlags[37] = (questFlags[37] ?? 0) & 0xfb;
+  else if (whoAmI === 0x6e) questFlags[4] = 1;
+  else if (whoAmI === 0x8e) questFlags[11] = 1;
+  else if (whoAmI === 0xe7) questFlags[37] = (questFlags[37] ?? 0) | 4;
+}
+
+export function sourceUw1FatalNpcResult(
+  whoAmI: number,
+  specialDeathState: number,
+): { health: number; awardExperience: number; specialDeathState: number } | undefined {
+  if (whoAmI === 0x0b) return { health: 0x3c, awardExperience: 0, specialDeathState };
+  if (whoAmI !== 0x16) return undefined;
+  return {
+    health: 1,
+    awardExperience: specialDeathState === 0 ? 500 : 0,
+    specialDeathState: 1,
+  };
+}
+
+const UW1_TALISMAN_IDS = new Set([0x0a, 0x36, 0x37, 0x93, 0x97, 0xae, 0xbf, 0x11f, 0x136]);
+
+export function sourceUw1TalismanSacrifice(
+  levelIndex: number,
+  tileX: number,
+  tileY: number,
+  itemId: number,
+  garamonBuried: boolean,
+  talismansRemaining: number,
+): number | undefined {
+  if (levelIndex !== 7 || !garamonBuried || talismansRemaining <= 0 ||
+    tileX < 30 || tileX > 34 || tileY < 31 || tileY > 34 || !UW1_TALISMAN_IDS.has(itemId)) {
+    return undefined;
+  }
+  return talismansRemaining - 1;
+}
+
+export function sourceSilverSeedTerrain(textureIndex: number): boolean {
+  const terrain = textureIndex - 210;
+  return (terrain >= 5 && terrain <= 11) ||
+    (terrain >= 18 && terrain <= 22) ||
+    (terrain >= 27 && terrain <= 31) ||
+    (terrain >= 35 && terrain <= 40);
+}
+
+export function sourceDirectionStringOffset(
+  sourceX: number,
+  sourceY: number,
+  targetX: number,
+  targetY: number,
+): number {
+  const x = targetX - sourceX;
+  const y = targetY - sourceY;
+  if (Math.floor(Math.abs(x) / 2) > Math.abs(y)) return x <= 0 ? 6 : 2;
+  if (Math.floor(Math.abs(y) / 2) <= Math.abs(x)) {
+    if (x >= 0) return y >= 0 ? 0 : 2;
+    return y <= 0 ? 5 : 7;
+  }
+  return y <= 0 ? 4 : 0;
+}
+
+export function sourceShrineSkillIncrease(
+  skillIndex: number,
+  currentValue: number,
+  strength: number,
+  dexterity: number,
+  intelligence: number,
+  random: () => number = Math.random,
+): { value: number; improved: boolean } {
+  const governingAttribute = skillIndex < 7 ? 0 : skillIndex < 10 ? 2 : 1;
+  const attributeValue = [strength, dexterity, intelligence][governingAttribute] ?? 0;
+  if ((attributeValue << 1) < currentValue || currentValue >= 30) {
+    return { value: currentValue, improved: false };
+  }
+  let value = currentValue + 1;
+  if (governingAttribute !== 0) {
+    if (governingAttribute / 2 > value) value += 1;
+    if (value < governingAttribute) {
+      const ranges = [0x19, 0x28, 0x0a];
+      if (sourceRandomModulo(random, ranges[governingAttribute]!) < governingAttribute - value) {
+        value += 1;
+      }
+    }
+  }
+  return { value: Math.min(30, value), improved: true };
+}
+
+export function sourceUw1DreamStage(
+  quest: number,
+  levelIndex: number,
+  foodFactor: 0 | 1,
+  garamonBuried: boolean,
+  random: () => number = Math.random,
+): number | undefined {
+  let stage = -1;
+  if ((quest & 1) !== 0) {
+    if (levelIndex > 0 && (quest & 2) === 0) stage = 1;
+    else if ((quest & 4) !== 0) stage = 2;
+    else if ((quest & 8) !== 0) stage = 3;
+  } else stage = 0;
+  if (stage === 0 && sourceRandomModulo(random, 4 + foodFactor * 4) === 0) {
+    stage = 4 + sourceRandomModulo(random, 6);
+    if ((quest & (1 << stage)) !== 0) stage = -1;
+  }
+  return stage >= 0 && !garamonBuried ? stage : undefined;
+}
+
 export class InteractionController {
   private mode: InteractionMode = "default";
   private readonly inventory: PlayerInventory;
   private readonly context: CanvasRenderingContext2D;
+  private readonly nextRandom: SourceRandomFunction =
+    (): number => this.callbacks.random?.() ?? Math.random();
   private quantityAction: ((quantity: number) => void) | undefined;
+  private pendingQuantityDrop:
+    | { kind: "conversation" | "hud"; x: number; y: number }
+    | { kind: "world"; screenPoint?: THREE.Vector2 }
+    | undefined;
+  private confirmationAction: ((confirmed: boolean) => void) | undefined;
+  private mantraPrompt = false;
+  private useTool: LevelObject | undefined;
+  private repairInProgress = false;
   private vitality = 34;
   private maximumVitality = 34;
   private mana = 0;
   private maximumMana = 0;
   private poisoned = false;
+  private poisonStrength = 0;
+  private foodLevel = 0;
+  private elapsedGameSeconds = 0;
+  private nextMagicObjectCastTime = 0;
+  private incenseCounter = 0;
+  private gotCupOfWonder = false;
+  private silverTreeLevel = 0;
+  private gotKeyOfTruth = false;
+  private moonstoneLevel = 2;
+  private garamonBuried = false;
+  private tybalOrbDestroyed = false;
+  private instrument: { itemId: number; notes: string } | undefined;
   private activeLightBrightness = 0;
-  private readonly lightTimers = new Map<LevelObject, number>();
+  private sourceStatusUpdateCounter = 0;
+  private sourceStatusUpdateSerial: number | undefined;
   private weaponAnimation: {
     frames: number[];
     position: number;
     elapsed: number;
     holdLast: boolean;
   } | undefined;
-  private pendingAttack: { damage: number; attackScore: number; remaining: number } | undefined;
+  private pendingAttack: {
+    damage: number;
+    attackScore: number;
+    damageResolver?: (rollResult: SkillRollResult) => number;
+    remaining: number;
+    screenPoint?: THREE.Vector2;
+  } | undefined;
   private attackCharging = false;
   private attackCharge = 0;
   private attackStrike = 0;
+  private attackScreenPoint: THREE.Vector2 | undefined;
   private compassHeading = 0;
   private powerGemFrame = 0;
   private maximumPowerElapsed = 0;
   private playerName = "Avatar";
   private playerClassIndex = 0;
+  private playerGender = 0;
+  private playerHandedness = 0;
+  private playerAppearance = 0;
+  private playerDifficulty = 0;
   private playerLevel = 1;
   private playerStrength = 20;
   private playerDexterity = 16;
@@ -187,6 +1004,8 @@ export class InteractionController {
   private readonly knownRunes: boolean[] = new Array(24).fill(false);
   private readonly activeRunes: number[] = [];
   private readonly activeSpellEffects = new Map<string, number>();
+  private pendingSpell: SpellDefinition | undefined;
+  private pendingSpellManaCost = 0;
   private panelMode: PanelMode = "inventory";
   private panelTransition: {
     from: PanelMode;
@@ -196,8 +1015,10 @@ export class InteractionController {
   private readonly conversationStorage = createConversationStorage();
   private readonly npcInventories = new WeakMap<LevelObject, LevelObject[]>();
   private conversation: ConversationSession | undefined;
+  private temporaryConversationNpc: LevelObject | undefined;
+  private afterTemporaryConversation: (() => void) | undefined;
   private conversationDraft = "";
-  private nextConversationObjectIndex = -100_000;
+  private previousSwimCounter = 0;
   private mapVisible = false;
   private mapAssets: GameAssets | undefined;
   private mapEraseMode = false;
@@ -206,6 +1027,7 @@ export class InteractionController {
   private musicEnabled = true;
   private soundEnabled = true;
   private detailLevel = 3;
+  private equippedCursedObjects = new Set<LevelObject>();
 
   constructor(
     private readonly camera: THREE.PerspectiveCamera,
@@ -217,6 +1039,8 @@ export class InteractionController {
     private readonly quantityInput: HTMLInputElement,
     private readonly callbacks: InteractionCallbacks,
   ) {
+    const source = callbacks.random as SourceRandomFunction | undefined;
+    if (source?.nextInteger) this.nextRandom.nextInteger = source.nextInteger;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("2D interaction canvas is unavailable");
     this.context = context;
@@ -225,12 +1049,41 @@ export class InteractionController {
       assets.specificObjectProperties,
       20,
       assets.itemCombinationRules,
+      {
+        allocate: () => {
+          const index = allocateLevelObjectIndex(this.assets.level, false);
+          if (index === undefined) throw new RangeError("The UW1 static object table has no free inventory slot");
+          return index;
+        },
+        register: (object) => {
+          const current = this.assets.level.objectTable[object.listIndex];
+          const currentIsWorldObject = current !== undefined && this.assets.level.objects.includes(current);
+          if (object.listIndex < 0x100 || object.listIndex >= 0x400 || currentIsWorldObject) {
+            const index = allocateLevelObjectIndex(this.assets.level, false);
+            if (index === undefined) throw new RangeError("The UW1 static object table has no free inventory slot");
+            object.listIndex = index;
+          }
+          registerLevelObject(this.assets.level, object, false);
+        },
+        release: (object) => releaseLevelObject(this.assets.level, object),
+      },
     );
+    this.conversationStorage.questFlags[36] = 8;
     this.quantityInput.addEventListener("keydown", (event) => {
       event.stopPropagation();
       if (this.mapNotePosition) {
         if (event.key === "Enter") this.submitMapNote();
         if (event.key === "Escape") this.cancelMapNote();
+        return;
+      }
+      if (this.confirmationAction) {
+        if (event.key === "Enter") this.submitConfirmation();
+        if (event.key === "Escape") this.cancelConfirmation();
+        return;
+      }
+      if (this.mantraPrompt) {
+        if (event.key === "Enter") this.submitMantra();
+        if (event.key === "Escape") this.cancelMantra();
         return;
       }
       if (event.key === "Enter") this.submitQuantity();
@@ -240,22 +1093,47 @@ export class InteractionController {
   }
 
   changeWorld(world: WorldObjects, activation: ActivationSystem, assets: GameAssets): void {
+    this.inventory.syncSourceLinks();
+    const inventoryObjects = this.inventory.allObjects();
+    migrateInventorySourceObjects(
+      inventoryObjects,
+      this.assets.level,
+      assets.level,
+      this.assets.objectProperties,
+    );
     this.world = world;
     this.activation = activation;
     this.assets = assets;
+    this.inventory.syncSourceLinks();
+    this.pendingSpell = undefined;
+    this.pendingSpellManaCost = 0;
     this.inventory.closeWorldContainers();
     this.render();
   }
 
   setMode(mode: InteractionMode): void {
     if (this.conversation) return;
+    if (
+      mode === "attack" && this.mode !== "attack" &&
+      !sourceCanDrawWeapon(this.callbacks.playerSwimCounter?.() ?? 0)
+    ) return;
     this.mode = this.mode === mode ? "default" : mode;
+    if (this.mode !== "use") this.useTool = undefined;
     if (this.mode !== "attack") {
       this.attackCharging = false;
+      this.attackScreenPoint = undefined;
       this.weaponAnimation = undefined;
     }
     this.canvas.dataset.mode = this.mode;
+    this.callbacks.modeChanged?.(this.mode);
     this.render();
+  }
+
+  syncPlayerSwimmingState(): void {
+    const swimCounter = this.callbacks.playerSwimCounter?.() ?? 0;
+    const putAwayWeapon = sourceDeepWaterPutsAwayWeapon(this.previousSwimCounter, swimCounter);
+    this.previousSwimCounter = swimCounter;
+    if (putAwayWeapon && this.mode === "attack") this.setMode("default");
   }
 
   setPanelMode(mode: PanelMode, animate = true): void {
@@ -277,19 +1155,26 @@ export class InteractionController {
     return true;
   }
 
-  performSelectedAction(): void {
+  performSelectedAction(screenPoint?: THREE.Vector2): void {
     if (this.mode === "default") return;
     if (this.mode === "attack") {
-      this.beginAttack();
+      this.beginAttack(screenPoint);
       this.attackCharge = 100;
-      this.releaseAttack();
+      this.releaseAttack(screenPoint);
       return;
     }
-    const target = this.world.target(this.camera)?.object;
+    if (this.mode === "look") {
+      this.lookAtWorld(screenPoint);
+      return;
+    }
+    const target = this.interactionTarget(false, screenPoint)?.object;
+    if (this.mode === "use" && this.useTool && !target) {
+      this.useTool = undefined;
+      this.render();
+      return;
+    }
     if (!target) {
-      const messageIndex = this.mode === "look"
-        ? 154
-        : this.mode === "pickup"
+      const messageIndex = this.mode === "pickup"
           ? 155
           : this.mode === "talk"
             ? 156
@@ -298,11 +1183,16 @@ export class InteractionController {
       return;
     }
 
+    if ((this.mode === "pickup" || this.mode === "use") && !this.canReach(target)) {
+      if (this.useTool) {
+        this.useTool = undefined;
+        this.render();
+      }
+      this.show(this.assets.strings.get(1, this.mode === "pickup" ? 94 : 185));
+      return;
+    }
+
     switch (this.mode) {
-      case "look":
-        this.show(lookAtObjectText(this.assets.strings, target));
-        this.activation.notify("look", target);
-        break;
       case "pickup":
         this.pickup(target);
         break;
@@ -317,22 +1207,22 @@ export class InteractionController {
     }
   }
 
-  performContextAction(): void {
+  performContextAction(screenPoint?: THREE.Vector2): void {
     if (this.mode === "default") {
-      const target = this.world.target(this.camera)?.object;
-      this.show(target
-        ? lookAtObjectText(this.assets.strings, target)
-        : this.assets.strings.get(1, 154));
-      if (target) this.activation.notify("look", target);
+      this.lookAtWorld(screenPoint);
       return;
     }
-    this.performSelectedAction();
+    this.performSelectedAction(screenPoint);
   }
 
   performDirectUse(): void {
-    const target = this.world.target(this.camera)?.object;
+    const target = this.interactionTarget(true)?.object;
     if (!target) {
       this.show(this.assets.strings.get(1, 94));
+      return;
+    }
+    if (!this.canReach(target)) {
+      this.show(this.assets.strings.get(1, 185));
       return;
     }
     this.use(target);
@@ -342,8 +1232,39 @@ export class InteractionController {
     const object = this.inventory.hand;
     if (!object || !this.world.dropObject(this.camera, object)) return false;
     this.inventory.takeHand();
+    if (object.itemId === 0x126) this.moonstoneLevel = this.assets.level.index + 1;
     this.render();
     return true;
+  }
+
+  throwHeldInWorld(screenPoint?: THREE.Vector2): boolean {
+    const object = this.inventory.hand;
+    if (!object) return false;
+    const mass = this.assets.objectProperties[object.itemId]?.mass ?? 1;
+    const damage = Math.max(1, 1 + Math.floor(mass / 4));
+    const attackScore = (this.playerSkills[2] ?? 0) + Math.floor(this.playerDexterity / 7) + 7;
+    const playerHeight = this.assets.objectProperties[0x7f]?.height ?? 0x17;
+    const heightAdjustment = this.callbacks.playerProjectileCameraAdjustment?.(playerHeight) ?? 0;
+    if (!this.world.launchThrownObject(
+      this.camera,
+      object,
+      damage,
+      attackScore,
+      heightAdjustment,
+      this.pointerProjectileDirection(screenPoint),
+    )) return false;
+    this.inventory.takeHand();
+    this.render();
+    return true;
+  }
+
+  prepareLevelChange(worldX: number, mapY: number): LevelObject | undefined {
+    const object = this.inventory.hand;
+    if (!object || !this.world.dropObjectAt(worldX, mapY, object)) return undefined;
+    this.inventory.takeHand();
+    if (object.itemId === 0x126) this.moonstoneLevel = this.assets.level.index + 1;
+    this.render();
+    return object;
   }
 
   inventoryObjects(): readonly LevelObject[] {
@@ -354,6 +1275,7 @@ export class InteractionController {
     return {
       inventory: this.inventory.snapshot(),
       knownRunes: [...this.knownRunes],
+      activeRunes: [...this.activeRunes],
       activeSpellEffects: [...this.activeSpellEffects],
       panelMode: this.panelMode,
       musicEnabled: this.musicEnabled,
@@ -362,16 +1284,28 @@ export class InteractionController {
       conversationGlobals: [...this.conversationStorage.globals].map(([slot, values]) => [slot, [...values]]),
       questFlags: [...this.conversationStorage.questFlags],
       trapFlags: [...this.conversationStorage.trapFlags],
+      incenseCounter: this.incenseCounter,
+      gotCupOfWonder: this.gotCupOfWonder,
+      silverTreeLevel: this.silverTreeLevel,
+      gotKeyOfTruth: this.gotKeyOfTruth,
+      moonstoneLevel: this.moonstoneLevel,
+      garamonBuried: this.garamonBuried,
+      tybalOrbDestroyed: this.tybalOrbDestroyed,
     };
   }
 
   restore(snapshot: InteractionSnapshot): void {
     this.inventory.restore(snapshot.inventory);
+    this.syncEquippedCurses(false);
     for (let index = 0; index < this.knownRunes.length; index += 1) {
       this.knownRunes[index] = snapshot.knownRunes[index] ?? false;
     }
+    this.activeRunes.splice(0, this.activeRunes.length, ...(snapshot.activeRunes ?? []));
     this.activeSpellEffects.clear();
-    for (const [effect, remaining] of snapshot.activeSpellEffects) this.activeSpellEffects.set(effect, remaining);
+    for (const [effect, remaining] of snapshot.activeSpellEffects) {
+      this.activeSpellEffects.set(effect, remaining);
+      this.callbacks.applyPlayerSpellEffect?.(effect, remaining);
+    }
     this.panelMode = snapshot.panelMode;
     this.musicEnabled = snapshot.musicEnabled;
     this.soundEnabled = snapshot.soundEnabled;
@@ -381,6 +1315,15 @@ export class InteractionController {
     for (const [slot, values] of snapshot.conversationGlobals) this.conversationStorage.globals.set(slot, [...values]);
     this.conversationStorage.questFlags.set(snapshot.questFlags);
     this.conversationStorage.trapFlags.set(snapshot.trapFlags);
+    this.incenseCounter = snapshot.incenseCounter ?? 0;
+    this.gotCupOfWonder = snapshot.gotCupOfWonder ?? false;
+    this.silverTreeLevel = snapshot.silverTreeLevel ?? 0;
+    this.gotKeyOfTruth = snapshot.gotKeyOfTruth ?? false;
+    this.moonstoneLevel = snapshot.moonstoneLevel ?? 2;
+    this.garamonBuried = snapshot.garamonBuried ?? false;
+    this.tybalOrbDestroyed = snapshot.tybalOrbDestroyed ?? false;
+    this.pendingSpell = undefined;
+    this.pendingSpellManaCost = 0;
     this.callbacks.audioChanged?.(this.musicEnabled, this.soundEnabled);
     this.callbacks.detailChanged?.(this.detailLevel);
     this.updateLightLevel();
@@ -393,6 +1336,107 @@ export class InteractionController {
 
   get mapActive(): boolean {
     return this.mapVisible;
+  }
+
+  get holdingObject(): boolean {
+    return this.inventory.hand !== undefined;
+  }
+
+  get silverTreeDungeonLevel(): number {
+    return this.silverTreeLevel;
+  }
+
+  get searchSkill(): number {
+    return this.playerSkills[11] ?? 0;
+  }
+
+  openOptions(): boolean {
+    const blockStringIndex = sourceOptionsBlockStringIndex(
+      this.inventory.hand,
+      this.pendingSpell !== undefined || this.pendingAttack !== undefined || this.useTool !== undefined,
+      this.assets.level.index,
+    );
+    if (blockStringIndex !== undefined) {
+      this.show(this.assets.strings.get(1, blockStringIndex));
+      return false;
+    }
+    this.commandMenu = "options";
+    this.render();
+    return true;
+  }
+
+  openSaveMenu(): void {
+    if (!this.openOptions()) return;
+    this.openSaveRestoreMenu("save");
+  }
+
+  openRestoreMenu(): void {
+    if (!this.openOptions()) return;
+    this.openSaveRestoreMenu("restore");
+  }
+
+  openQuitMenu(): void {
+    if (!this.openOptions()) return;
+    this.commandMenu = "quit";
+    this.render();
+  }
+
+  toggleMusic(): void {
+    this.musicEnabled = !this.musicEnabled;
+    this.callbacks.audioChanged?.(this.musicEnabled, this.soundEnabled);
+    this.render();
+  }
+
+  toggleSound(): void {
+    this.soundEnabled = !this.soundEnabled;
+    this.callbacks.audioChanged?.(this.musicEnabled, this.soundEnabled);
+    this.render();
+  }
+
+  cycleDetail(): void {
+    this.detailLevel = (this.detailLevel + 1) & 3;
+    this.callbacks.detailChanged?.(this.detailLevel);
+    this.render();
+  }
+
+  cancelCommand(): void {
+    if (this.commandMenu === "actions") return;
+    this.commandMenu = "actions";
+    this.render();
+  }
+
+  flipPanel(): void {
+    if (!this.panelTransition) {
+      this.transitionPanel(this.panelMode === "inventory" ? "stats" : "inventory");
+    }
+  }
+
+  castPreparedRunes(): void {
+    this.castPreparedSpell();
+  }
+
+  useTrackingSkill(): void {
+    this.showMonsterActivity(this.playerSkills[12] ?? 0, 8);
+  }
+
+  makeCamp(): void {
+    this.useBedroll();
+  }
+
+  beginKeyboardAttack(strike: 0 | 1 | 2): boolean {
+    const screenY = strike === 0 ? 0 : strike === 1 ? -1 : 1;
+    return this.beginAttack(new THREE.Vector2(0, screenY));
+  }
+
+  cursorFrame(x: number, viewportCursor?: number): GraphicFrame | null | undefined {
+    const spellCursor = this.pendingSpell ? sourceSpellTargetingCursor(this.pendingSpell) : undefined;
+    if (spellCursor !== undefined) return this.assets.cursorFrames[spellCursor];
+    if (this.inventory.hand) return this.assets.objectFrames[this.inventory.hand.itemId];
+    if (this.useTool) return this.assets.objectFrames[this.useTool.itemId];
+    if (this.mapVisible) return this.assets.cursorFrames[this.mapEraseMode ? 13 : x < 256 ? 14 : 12];
+    if (this.attackCharging) return this.assets.cursorFrames[9];
+    if (viewportCursor !== undefined) return this.assets.cursorFrames[viewportCursor];
+    return this.assets.cursorFrames[0];
   }
 
   openMap(): void {
@@ -408,6 +1452,19 @@ export class InteractionController {
     if (!this.mapVisible) return false;
     if (this.mapNotePosition) return true;
     if (["Escape", "Enter", "Space"].includes(event.code)) this.closeMap();
+    return true;
+  }
+
+  handleInstrumentKey(event: KeyboardEvent): boolean {
+    if (!this.instrument) return false;
+    event.preventDefault();
+    if (event.repeat) return true;
+    if (/^[0-9]$/.test(event.key)) {
+      this.instrument.notes += event.key;
+      this.callbacks.playInstrumentNote?.(this.instrument.itemId, Number(event.key));
+      return true;
+    }
+    if (event.key === "Escape") this.stopInstrument();
     return true;
   }
 
@@ -448,19 +1505,83 @@ export class InteractionController {
 
   handleConversationPoint(x: number, y: number): boolean {
     const conversation = this.conversation;
-    if (!conversation || y < 9 || y >= 47) return false;
-    const row = y < 28 ? 0 : 1;
-    if (x >= 82 && x < 139) {
-      const slot = row * 2 + (x < 111 ? 0 : 1);
+    const hit = this.conversationTradeHit(x, y);
+    if (!conversation || !hit) return false;
+    if (hit.side === "npc") {
+      if (this.inventory.hand) return true;
+      const slot = hit.slot;
       if (conversation.toggleNpcTradeSlot(slot)) this.render();
       return true;
     }
-    if (x >= 139 && x < 196) {
-      const slot = row * 2 + (x < 168 ? 0 : 1);
-      if (conversation.cyclePlayerTradeSlot(slot)) this.render();
+    if (this.inventory.hand) {
+      this.placeHandInPlayerTradeSlot(hit.slot);
       return true;
     }
+    if (conversation.togglePlayerTradeSlot(hit.slot)) this.render();
+    return true;
+  }
+
+  canBeginConversationDrag(x: number, y: number, mouseButton = 0): boolean {
+    if (!this.conversation || mouseButton !== 0 || this.inventory.hand) return false;
+    const hit = this.conversationTradeHit(x, y);
+    if (hit && this.conversation.tradeSlotObject(hit.side, hit.slot)) return true;
+    return this.canBeginInventoryDrag(x, y, mouseButton);
+  }
+
+  beginConversationDrag(x: number, y: number): boolean {
+    const conversation = this.conversation;
+    if (!conversation || !this.canBeginConversationDrag(x, y, 0)) return false;
+    const hit = this.conversationTradeHit(x, y);
+    if (!hit) return this.beginInventoryDrag(x, y);
+    const object = conversation.tradeSlotObject(hit.side, hit.slot);
+    if (!object) return false;
+    const take = (quantity: number): void => {
+      const available = inventoryObjectQuantity(object);
+      const result = quantity < available
+        ? this.inventory.pickupWorldQuantity(object, quantity)
+        : this.inventory.pickupWorld(object, this.prepareInventoryObjectGraph(object));
+      if (result === "picked-up" && quantity >= available) {
+        conversation.takeTradeSlot(hit.side, hit.slot);
+      }
+      this.handleInventoryResult(result);
+      this.finishPendingQuantityDrop(result);
+    };
+    if (isInventoryStack(object)) {
+      this.requestQuantity(inventoryObjectQuantity(object), take);
+    } else {
+      take(1);
+    }
+    return true;
+  }
+
+  endConversationDrag(x: number, y: number): boolean {
+    if (!this.inventory.hand && this.quantityAction) {
+      this.pendingQuantityDrop = { kind: "conversation", x, y };
+      return true;
+    }
+    const hit = this.conversationTradeHit(x, y);
+    if (hit?.side === "player") return this.placeHandInPlayerTradeSlot(hit.slot);
+    if (this.inventoryHit(x, y)) return this.handleHudPoint(x, y, 0);
     return false;
+  }
+
+  endInventoryDragOnHud(x: number, y: number): boolean {
+    if (!this.inventory.hand && this.quantityAction) {
+      this.pendingQuantityDrop = { kind: "hud", x, y };
+      return true;
+    }
+    return this.handleHudPoint(x, y, 0);
+  }
+
+  endInventoryDragInWorld(screenPoint?: THREE.Vector2): boolean {
+    if (!this.inventory.hand && this.quantityAction) {
+      this.pendingQuantityDrop = {
+        kind: "world",
+        screenPoint: screenPoint?.clone(),
+      };
+      return true;
+    }
+    return this.throwHeldInWorld(screenPoint);
   }
 
   get armourProtection(): number {
@@ -468,41 +1589,89 @@ export class InteractionController {
   }
 
   get combatDefense(): number {
-    const weapon = this.equippedMeleeWeapon();
-    const spellProtection = (this.activeSpellEffects.has("iron-flesh") ? 20 : 0) +
-      (this.activeSpellEffects.has("resist-blows") ? 10 : 0);
-    return this.inventory.armourProtection + spellProtection +
-      (this.playerSkills[1] ?? 0) +
-      ((this.playerSkills[weapon.skill] ?? 0) >> 1);
+    return this.combatDefenseForBodyPart(0);
   }
 
-  get visibilityModifier(): number {
-    if (this.activeSpellEffects.has("invisibility")) return 0.1;
-    if (this.activeSpellEffects.has("conceal")) return 0.3;
-    if (this.activeSpellEffects.has("stealth")) return 0.6;
-    return 1;
+  combatDefenseForBodyPart(bodyPart: number): number {
+    const equipment = this.sourceEquipmentEffects;
+    return (this.playerSkills[1] ?? 0) + equipment.luckProtection +
+      this.wornArmourEnchantmentBonus(bodyPart).protection;
+  }
+
+  combatToughnessForBodyPart(bodyPart: number): number {
+    const equipment = this.sourceEquipmentEffects;
+    const spellToughness = Math.max(
+      this.activeSpellEffects.has("iron-flesh") ? 5 : 0,
+      this.activeSpellEffects.has("thick-skin") ? 3 : 0,
+      this.activeSpellEffects.has("resist-blows") ? 2 : 0,
+      equipment.damageResistance,
+    );
+    return this.inventory.armourToughness(bodyPart) +
+      this.wornArmourEnchantmentBonus(bodyPart).toughness + spellToughness;
+  }
+
+  get visibilityScore(): number {
+    const equipment = this.sourceEquipmentEffects;
+    if (this.activeSpellEffects.has("invisibility") || equipment.invisibility) return 0;
+    const base = sourcePlayerVisibility(this.playerSkills[13] ?? 0);
+    return this.activeSpellEffects.has("conceal") || equipment.conceal ? Math.max(0, base - 5) : base;
+  }
+
+  get quietnessScore(): number {
+    const equipment = this.sourceEquipmentEffects;
+    if (this.activeSpellEffects.has("stealth") || equipment.stealth) return 0;
+    return sourcePlayerQuietness(this.playerSkills[13] ?? 0);
   }
 
   get worldFrozen(): boolean {
-    return this.activeSpellEffects.has("freeze-time");
+    return this.repairInProgress || this.activeSpellEffects.has("freeze-time") ||
+      this.sourceEquipmentEffects.freezeTime;
+  }
+
+  get equipmentEffects(): SourceEquipmentEffects {
+    return this.sourceEquipmentEffects;
+  }
+
+  get isTybalOrbDestroyed(): boolean {
+    return this.tybalOrbDestroyed;
+  }
+
+  applyExternalSpellEffect(effect: string, duration: number): void {
+    this.applySourceDuration(effect, duration);
+    this.render();
+  }
+
+  get inventoryWeightTenths(): number {
+    return this.inventory.inventoryWeightTenths;
+  }
+
+  get carryLimitTenths(): number {
+    return this.inventory.carryLimitTenths;
   }
 
   damageArmour(equipmentDamage: number): void {
-    this.handleEquipmentDamage(this.inventory.damageArmour(equipmentDamage));
+    this.handleEquipmentDamage(this.inventory.damageArmour(equipmentDamage, this.nextRandom));
   }
 
   damageWeapon(equipmentDamage: number): void {
-    this.handleEquipmentDamage(this.inventory.damageWeapon(equipmentDamage));
+    this.handleEquipmentDamage(this.inventory.damageWeapon(equipmentDamage, this.nextRandom));
   }
 
   setPlayerStatus(status: PlayerStatus): void {
+    this.syncPlayerClock(status);
     this.vitality = status.vitality;
     this.maximumVitality = status.maximumVitality;
     this.mana = status.mana;
     this.maximumMana = status.maximumMana;
     this.poisoned = status.poisoned;
+    this.poisonStrength = status.poisonStrength ?? (status.poisoned ? 1 : 0);
+    this.foodLevel = status.foodLevel ?? 0;
     this.playerName = status.name;
     this.playerClassIndex = status.classIndex;
+    this.playerGender = status.gender ?? 0;
+    this.playerHandedness = status.handedness ?? 0;
+    this.playerAppearance = status.appearance ?? 0;
+    this.playerDifficulty = status.difficulty ?? 0;
     this.playerLevel = status.level;
     this.playerStrength = status.strength;
     this.playerDexterity = status.dexterity;
@@ -510,7 +1679,94 @@ export class InteractionController {
     this.playerExperience = status.experience;
     this.playerTrainingPoints = status.trainingPoints;
     this.playerSkills = status.skills;
+    this.canvas.dataset.vitality = String(this.vitality);
+    this.canvas.dataset.mana = String(this.mana);
+    this.canvas.dataset.poisoned = String(this.poisoned);
+    this.canvas.dataset.foodLevel = String(status.foodLevel ?? 0);
+    this.canvas.dataset.fatigue = String(status.fatigue ?? 0);
+    this.canvas.dataset.intoxication = String(status.intoxication ?? 0);
     this.render();
+  }
+
+  syncPlayerClock(status: Pick<PlayerStatus, "elapsedGameSeconds" | "sourceStatusUpdateCounter" | "sourceStatusUpdateSerial">): void {
+    this.elapsedGameSeconds = status.elapsedGameSeconds ?? 0;
+    this.canvas.dataset.elapsedGameSeconds = String(this.elapsedGameSeconds);
+    const serial = status.sourceStatusUpdateSerial;
+    if (serial === undefined) return;
+    if (this.sourceStatusUpdateSerial === undefined || serial < this.sourceStatusUpdateSerial) {
+      this.sourceStatusUpdateSerial = serial;
+      this.sourceStatusUpdateCounter = status.sourceStatusUpdateCounter ?? 0;
+      return;
+    }
+    let changed = false;
+    for (let update = this.sourceStatusUpdateSerial; update < serial; update += 1) {
+      this.sourceStatusUpdateCounter += 1;
+      changed = this.advanceActiveSpellStabilityTick() || changed;
+      changed = this.burnEquippedLightSources(1, this.sourceStatusUpdateCounter) || changed;
+      if (this.sourceStatusUpdateCounter === 0x18) this.sourceStatusUpdateCounter = 0;
+    }
+    this.sourceStatusUpdateSerial = serial;
+    this.sourceStatusUpdateCounter = status.sourceStatusUpdateCounter ?? this.sourceStatusUpdateCounter;
+    if (changed) {
+      this.updateLightLevel();
+      this.render();
+    }
+  }
+
+  advanceLightSourcesForSleep(result: SourceBedrollSleepResult): void {
+    let changed = this.burnEquippedLightSources(result.firstHours * 0xb4, 0);
+    if (result.secondHours > 0) {
+      changed = this.burnEquippedLightSources(result.secondHours * 0xb4, 0) || changed;
+    }
+    if (changed) {
+      this.updateLightLevel();
+      this.render();
+    }
+  }
+
+  clearActiveSpellEffectsForSleep(): void {
+    for (const effect of this.activeSpellEffects.keys()) {
+      this.callbacks.applyPlayerSpellEffect?.(effect, 0);
+    }
+    this.activeSpellEffects.clear();
+    this.updateLightLevel();
+    this.render();
+  }
+
+  private burnEquippedLightSources(elapsedUpdateCount: number, sourceUpdateCounter: number): boolean {
+    let changed = false;
+    for (const slot of ["rightShoulder", "leftShoulder", "rightHand", "leftHand"] as const) {
+      const object = this.inventory.equipment[slot];
+      if (!object || object.itemId < 0x94 || object.itemId > 0x97) continue;
+      const duration = this.assets.specificObjectProperties.lightSources[object.itemId - 0x90]?.duration ?? 0;
+      const decrement = sourceLightQualityDecrement(elapsedUpdateCount, sourceUpdateCounter, duration);
+      if (decrement === 0) continue;
+      if (object.quality > decrement) {
+        object.quality -= decrement;
+      } else {
+        object.quality = 0;
+        object.itemId -= 4;
+      }
+      this.world.refreshObject(object);
+      changed = true;
+    }
+    return changed;
+  }
+
+  private advanceActiveSpellStabilityTick(): boolean {
+    let changed = false;
+    for (const [effect, remaining] of this.activeSpellEffects) {
+      const next = remaining - SOURCE_PLAYER_STATUS_TICK_SECONDS;
+      if (next > 0) {
+        this.activeSpellEffects.set(effect, next);
+        this.callbacks.applyPlayerSpellEffect?.(effect, next);
+      } else {
+        this.activeSpellEffects.delete(effect);
+        this.callbacks.applyPlayerSpellEffect?.(effect, 0);
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   setCompassHeading(heading: number): void {
@@ -549,12 +1805,44 @@ export class InteractionController {
     if (this.pendingAttack) {
       this.pendingAttack.remaining -= deltaSeconds;
       if (this.pendingAttack.remaining <= 0) {
-        const { damage, attackScore } = this.pendingAttack;
+        const { damage, attackScore, damageResolver, screenPoint } = this.pendingAttack;
         this.pendingAttack = undefined;
-        const object = this.world.target(this.camera)?.object;
+        const strike = this.playerMeleeStrike(screenPoint);
+        const object = strike?.value;
         if (object) {
-          const result = this.world.attackObject(object, damage, attackScore);
+          const bodyPart = this.playerMeleeBodyPart(object, strike.bottomRaw, strike.topRaw);
+          const result = this.world.attackObject(
+            object,
+            damage,
+            attackScore,
+            4,
+            true,
+            bodyPart,
+            damageResolver,
+          );
+          if (result.hit) {
+            this.callbacks.playSound?.(4);
+          } else {
+            const defenderSoundClass = object.itemId >= 0x40 && object.itemId < 0x80
+              ? this.assets.specificObjectProperties.critters[object.itemId - 0x40]?.defenderImpactSoundClass ?? 0
+              : 0;
+            this.callbacks.playSound?.(sourceMeleeImpactSound(1, defenderSoundClass));
+          }
           if (result.killed) this.callbacks.worldChanged();
+        } else {
+          const surface = this.callbacks.worldSurfaceTarget?.(
+            screenPoint,
+            (this.playerMeleeWeaponRadius() + 3) / 8,
+          );
+          if (
+            surface && surface.worldX !== undefined &&
+            surface.mapY !== undefined && surface.height !== undefined
+          ) {
+            this.world.spawnMeleeWallImpact(surface.worldX, surface.mapY, surface.height);
+            this.callbacks.playSound?.(7);
+          } else {
+            this.callbacks.playSound?.(10);
+          }
         }
       }
     }
@@ -575,33 +1863,8 @@ export class InteractionController {
         }
       }
     }
-    for (const object of this.inventory.allObjects()) {
-      if (object.itemId < 0x94 || object.itemId > 0x97) continue;
-      const property = this.assets.specificObjectProperties.lightSources[object.itemId - 0x90];
-      if (!property || property.duration === 0) continue;
-      const remaining = (this.lightTimers.get(object) ?? 30) - deltaSeconds;
-      if (remaining > 0) {
-        this.lightTimers.set(object, remaining);
-        continue;
-      }
-      object.quality = Math.max(0, object.quality - 1);
-      if (object.quality === 0) {
-        object.itemId -= 4;
-        this.lightTimers.delete(object);
-        changed = true;
-      } else {
-        this.lightTimers.set(object, 30);
-      }
-    }
-    for (const [effect, remaining] of this.activeSpellEffects) {
-      const next = remaining - deltaSeconds;
-      if (next > 0) {
-        this.activeSpellEffects.set(effect, next);
-      } else {
-        this.activeSpellEffects.delete(effect);
-        changed = true;
-      }
-    }
+    changed = this.updateWards() || changed;
+    changed = this.updateGlowingRock() || changed;
     if (changed) {
       this.updateLightLevel();
       this.render();
@@ -619,8 +1882,7 @@ export class InteractionController {
         return true;
       }
       if (y >= 10 && y < 27) {
-        this.commandMenu = "options";
-        this.render();
+        this.openOptions();
         return true;
       }
       const button = BUTTON_HIT_AREAS.find((area) => y >= area.top && y <= area.bottom);
@@ -637,10 +1899,19 @@ export class InteractionController {
       const remaining = this.activeSpellEffects.get(effect) ?? 0;
       const name = UW1_SPELLS.find((definition) => definition.effect === effect)?.name ?? effect;
       if (mouseButton === 2) {
-        this.show(`${name} is ${remaining < 15 ? "unstable" : "stable"}.`);
+        this.show(`${name}${this.assets.strings.get(1, sourceSpellStabilityStringIndex(remaining))}`);
       } else {
         this.activeSpellEffects.delete(effect);
         this.callbacks.applyPlayerSpellEffect?.(effect, 0);
+        const replacement = sourceManualSpellCancellation(effect, remaining);
+        if (replacement) {
+          const replacementRemaining = Math.max(
+            replacement.remaining,
+            this.activeSpellEffects.get(replacement.effect) ?? 0,
+          );
+          this.activeSpellEffects.set(replacement.effect, replacementRemaining);
+          this.callbacks.applyPlayerSpellEffect?.(replacement.effect, replacementRemaining);
+        }
         if (["light", "night-vision", "daylight"].includes(effect)) this.updateLightLevel();
         this.render();
       }
@@ -651,9 +1922,7 @@ export class InteractionController {
       x >= CHAIN_X && x < CHAIN_X + 10 &&
       y >= CHAIN_HANDLE_Y && y < CHAIN_HANDLE_Y + 18
     ) {
-      if (!this.panelTransition) {
-        this.transitionPanel(this.panelMode === "inventory" ? "stats" : "inventory");
-      }
+      this.flipPanel();
       return true;
     }
 
@@ -730,7 +1999,7 @@ export class InteractionController {
       x >= area.left && x <= area.right && y >= area.top && y <= area.bottom
     ));
     if (equipmentArea) {
-      this.handleEquipment(equipmentArea.slot);
+      this.handleEquipment(equipmentArea.slot, mouseButton);
       return true;
     }
 
@@ -747,6 +2016,40 @@ export class InteractionController {
     return false;
   }
 
+  canBeginInventoryDrag(x: number, y: number, mouseButton = 0): boolean {
+    if (
+      mouseButton !== 0 || this.panelMode !== "inventory" || this.panelTransition ||
+      this.mapVisible || this.pendingSpell || this.useTool ||
+      this.inventory.hand
+    ) return false;
+    const hit = this.inventoryHit(x, y);
+    if (!hit) return false;
+    return hit.kind === "equipment"
+      ? this.inventory.equipmentObject(hit.slot) !== undefined
+      : this.inventory.visibleObject(hit.index) !== undefined;
+  }
+
+  beginInventoryDrag(x: number, y: number): boolean {
+    if (!this.canBeginInventoryDrag(x, y, 0)) return false;
+    const hit = this.inventoryHit(x, y)!;
+    if (hit.kind === "slot") {
+      const object = this.inventory.visibleObject(hit.index);
+      if (object && isInventoryStack(object)) {
+        this.requestQuantity(inventoryObjectQuantity(object), (quantity) => {
+          const result = this.inventory.takeVisibleQuantity(hit.index, quantity);
+          this.handleInventoryResult(result);
+          this.finishPendingQuantityDrop(result);
+        });
+        return true;
+      }
+    }
+    const result = hit.kind === "equipment"
+      ? this.inventory.interactEquipment(hit.slot)
+      : this.inventory.interactVisible(hit.index);
+    this.handleInventoryResult(result);
+    return result === "picked-up";
+  }
+
   private castPreparedSpell(): void {
     const definition = preparedSpell(this.activeRunes);
     const result = spellCastResult(
@@ -754,101 +2057,242 @@ export class InteractionController {
       this.playerLevel,
       this.mana,
       this.playerSkills[9] ?? 0,
-      Math.floor(Math.random() * 31),
+      sourceRandomModulo(this.nextRandom, 31),
     );
-    if (result !== "success") {
+    if (result === "not-a-spell" || result === "level" || result === "mana") {
       const messageIndex = result === "level"
         ? 210
         : result === "mana"
           ? 211
-          : result === "failure"
-            ? 213
-            : result === "backfire"
-              ? 214
-              : 212;
+          : 212;
       this.show(this.assets.strings.get(1, messageIndex));
-      if (result === "backfire") this.callbacks.damagePlayer?.(3);
+      this.callbacks.playSound?.(22);
       return;
     }
     if (!definition) return;
+    const cost = definition.circle * 3;
+    const manaTiming = sourceSpellManaTiming(definition, result);
+    if (manaTiming === "immediate" && !this.spendSpellMana(cost)) return;
+    if (result === "failure") {
+      this.show(this.assets.strings.get(1, 212));
+      this.callbacks.playSound?.(22);
+      this.render();
+      return;
+    }
+    if (result === "backfire") this.show(this.assets.strings.get(1, 214));
+    if (!this.playerMagicAllowed()) {
+      this.show(this.assets.strings.get(1, 213));
+      this.callbacks.playSound?.(22);
+      this.render();
+      return;
+    }
+    if (result === "backfire") {
+      this.callbacks.cursePlayer?.(sourceBackfireCurseDice(definition));
+      this.callbacks.flashViewport?.(0xa8, 0.1);
+      this.callbacks.playSound?.(16);
+      this.render();
+      return;
+    }
     if (
       definition.target === "duration" &&
       !this.activeSpellEffects.has(definition.effect) &&
-      this.activeSpellEffects.size >= 3
+      sourceMaintainedSpellCount(this.activeSpellEffects.keys()) >= 3
     ) {
       this.show("You cannot maintain another spell.");
+      this.callbacks.playSound?.(22);
       return;
     }
-    const target = definition.target === "target" ? this.world.target(this.camera, 8)?.object : undefined;
-    if (definition.target === "target" && !target) {
-      this.show(this.assets.strings.get(1, 152));
+    this.callbacks.playSound?.(16);
+    if (definition.target === "target") {
+      this.pendingSpell = definition;
+      this.pendingSpellManaCost = manaTiming === "release" ? cost : 0;
+    }
+    else this.executeSpell(definition, undefined);
+    const preservesResultMessage = definition.effect === "detect-monster" ||
+      definition.effect === "name-enchantment" ||
+      (definition.effect === "gate-travel" && this.moonstoneLevel === 0);
+    if (!preservesResultMessage) this.show(`Casting ${definition.words}`);
+    this.render();
+  }
+
+  private showMonsterActivity(skillValue: number, rangeExclusive: number): void {
+    const detections = this.world.detectMonsterActivity(
+      this.camera.position.x,
+      -this.camera.position.z,
+      rangeExclusive,
+      skillValue,
+    );
+    const reports = sourceDetectMonsterReports(detections, this.nextRandom);
+    if (reports.length === 0) {
+      this.show(this.assets.strings.get(1, 62));
       return;
     }
-    const cost = definition.circle * 3;
+    for (const report of reports) {
+      const quantityString = report.count > 4 ? 0x3d : report.count > 1 ? 0x3c : 0x3b;
+      this.show(
+        `${this.assets.strings.get(1, quantityString)}` +
+        `${this.assets.strings.get(1, 0x24 + report.direction)}`,
+      );
+    }
+  }
+
+  releasePendingSpell(screenPoint?: THREE.Vector2): boolean {
+    const definition = this.pendingSpell;
+    if (!definition) return false;
+    if (sourceSpellTargetingCursor(definition) === 9) {
+      this.pendingSpell = undefined;
+      const deferredManaCost = this.pendingSpellManaCost;
+      this.pendingSpellManaCost = 0;
+      const itemId = definition.effect === "magic-arrow" ? 0x17
+        : definition.effect === "lightning" ? 0x15
+          : definition.effect === "acid" ? 0x16
+            : 0x14;
+      if (this.launchSourceMagicProjectile(itemId, this.pointerProjectileDirection(screenPoint))) {
+        if (deferredManaCost > 0) this.spendSpellMana(deferredManaCost);
+      } else {
+        this.show(this.assets.strings.get(1, 255));
+      }
+      this.render();
+      return true;
+    }
+    const target = this.interactionTarget(true, screenPoint)?.object;
+    if (target && !this.canReach(target)) {
+      this.pendingSpell = undefined;
+      this.pendingSpellManaCost = 0;
+      this.show(this.assets.strings.get(1, 94));
+      this.render();
+      return true;
+    }
+    if (sourcePromptedTargetClick(target !== undefined) === "apply") {
+      this.castPendingSpellOn(target!);
+    } else {
+      this.pendingSpell = undefined;
+      this.pendingSpellManaCost = 0;
+      this.render();
+    }
+    return true;
+  }
+
+  private castPendingSpellOn(target: LevelObject): boolean {
+    const definition = this.pendingSpell;
+    if (!definition || sourceSpellTargetingCursor(definition) !== 10) return false;
+    this.pendingSpell = undefined;
+    this.pendingSpellManaCost = 0;
+    this.executeSpell(definition, target);
+    this.render();
+    return true;
+  }
+
+  private spendSpellMana(cost: number): boolean {
     if (this.callbacks.spendMana && !this.callbacks.spendMana(cost)) {
       this.show(this.assets.strings.get(1, 211));
-      return;
+      this.callbacks.playSound?.(22);
+      return false;
     }
     if (!this.callbacks.spendMana) this.mana -= cost;
-    this.executeSpell(definition, target);
-    this.show(`Casting ${definition.words}`);
-    this.render();
+    return true;
+  }
+
+  private playerMagicAllowed(): boolean {
+    const tile = tileAt(
+      this.assets.level,
+      Math.floor(this.camera.position.x),
+      Math.floor(-this.camera.position.z),
+    );
+    return sourcePlayerMagicAllowed(this.assets.level.index, tile?.magicDisabled ?? false);
   }
 
   private executeSpell(definition: SpellDefinition, target: LevelObject | undefined): void {
     if (definition.target === "duration") {
-      const duration = definition.circle * 30;
+      const duration = sourceRunicSpellDuration(definition, this.nextRandom);
       this.activeSpellEffects.set(definition.effect, duration);
       this.callbacks.applyPlayerSpellEffect?.(definition.effect, duration);
       if (["light", "night-vision", "daylight"].includes(definition.effect)) this.updateLightLevel();
       return;
     }
 
+    if (
+      !target && ["fear", "poison", "paralyze", "ally"].includes(definition.effect)
+    ) {
+      target = this.world.firstCritterInSourceClass7Area(
+        this.camera.position.x,
+        -this.camera.position.z,
+        this.camera.rotation.y,
+      );
+    }
+
     switch (definition.effect) {
       case "create-food": {
-        const direction = this.camera.getWorldDirection(new THREE.Vector3());
-        const tileX = Math.floor(this.camera.position.x + direction.x);
-        const tileY = Math.floor(-this.camera.position.z - direction.z);
-        const itemId = 0xb0 + Math.floor(Math.random() * 7);
+        const deviation = sourceRandomModulo(this.nextRandom, 26) - 13;
+        const placement = sourceSpellPlacement(
+          this.camera.position.x,
+          -this.camera.position.z,
+          this.camera.rotation.y,
+          deviation,
+          9,
+        );
+        const tile = tileAt(this.assets.level, placement.tileX, placement.tileY);
+        const itemId = 0xb0 + sourceRandomModulo(this.nextRandom, 7);
+        if (
+          !tile ||
+          !this.world.canPlaceSourceSpellObject(itemId, placement.rawX, placement.rawY, tile.floorHeight)
+        ) {
+          this.show(this.assets.strings.get(1, 277));
+          break;
+        }
         this.world.createObject({
           listIndex: 0,
           itemId,
           flags: 0,
           enchanted: false,
           doorDirection: false,
-          tileX,
-          tileY,
-          x: 3,
-          y: 3,
-          z: 0,
+          tileX: placement.tileX,
+          tileY: placement.tileY,
+          x: placement.x,
+          y: placement.y,
+          z: tile.floorHeight,
           heading: 0,
           next: 0,
           owner: 0,
           specialLink: 1,
-          quality: 40,
+          quality: 0x3f,
           hidden: false,
           quantityFlag: true,
-        }, tileX, tileY);
-        this.callbacks.worldChanged();
+        }, placement.tileX, placement.tileY);
         break;
       }
+      case "ward":
+        this.createWard();
+        break;
+      case "gate-travel":
+        if (this.moonstoneLevel === 0) this.show(this.assets.strings.get(1, 0x111));
+        else this.callbacks.gateTravel?.(this.moonstoneLevel - 1);
+        break;
       case "magic-arrow":
-        this.world.launchPlayerProjectile(this.camera, 0x17, 3, 100, (this.playerSkills[9] ?? 0) + 7);
+        this.launchSourceMagicProjectile(0x17);
         break;
       case "lightning":
-        this.world.launchPlayerProjectile(this.camera, 0x15, 8, 100, (this.playerSkills[9] ?? 0) + 7);
+        this.launchSourceMagicProjectile(0x15);
         break;
       case "fireball":
-        this.world.launchPlayerProjectile(this.camera, 0x14, 16, 100, (this.playerSkills[9] ?? 0) + 7);
+        this.launchSourceMagicProjectile(0x14);
         break;
       case "fear":
-        if (target?.mobile) target.mobile.goal = 6;
+        if (target?.mobile) {
+          if (sourceAttitudeSpellTransition(
+            "fear",
+            target.mobile,
+            this.sourceSpellAffectsTarget(target, 3),
+          )) {
+            this.world.spawnAnimoAtObject(target, 7);
+          }
+        }
         break;
       case "lesser-heal":
-        this.callbacks.healPlayer?.(10);
+        this.callbacks.healPlayer?.(this.diceRoll(2, 8));
         break;
       case "heal":
-        this.callbacks.healPlayer?.(30);
+        this.callbacks.healPlayer?.(this.diceRoll(4, 8));
         break;
       case "greater-heal":
         this.callbacks.healPlayer?.(this.maximumVitality);
@@ -857,53 +2301,404 @@ export class InteractionController {
         this.callbacks.curePoison?.();
         break;
       case "poison":
-        if (target) this.world.attackObject(target, 3, 40);
+        if (target?.mobile) {
+          this.world.spawnAnimoAtObject(target, 7, 7);
+          this.world.attackObject(target, this.diceRoll(5, 4), undefined, 0x13);
+        }
         break;
       case "paralyze":
-        if (target?.mobile) target.mobile.goal = 15;
+        if (target?.mobile && sourceAttitudeSpellTransition(
+          "paralyze",
+          target.mobile,
+          this.sourceSpellAffectsTarget(target, 3),
+        )) {
+          this.world.spawnAnimoAtObject(target, 7);
+        }
         break;
       case "ally":
-        if (target?.mobile) {
-          target.mobile.attitude = 2;
-          target.mobile.goal = 3;
-          target.mobile.goalTarget = 1;
+        if (target?.mobile && sourceAttitudeSpellTransition(
+          "ally",
+          target.mobile,
+          this.sourceSpellAffectsTarget(target, 3),
+        )) {
+          this.world.spawnAnimoAtObject(target, 7);
         }
         break;
       case "open":
-        if (target) this.world.setDoorOpen(target, true);
+        if (target) {
+          this.show(this.assets.strings.get(
+            1,
+            sourceOpenSpellStringIndex(this.activation.unlockWithSpell(target)),
+          ));
+        }
         break;
       case "strengthen-door":
-        if (target) target.quality = 63;
         break;
       case "remove-trap":
-        if (target && target.itemId >= 0x180) this.world.removeFromWorld(target);
+        if (target) {
+          const trap = this.activation.disarmTrapWithSpell(target);
+          if (trap) {
+            const trapType = trap.itemId === 0x180 && trap.owner !== 0
+              ? "poison trap"
+              : objectNoun(this.assets.strings, trap.itemId);
+            this.show(`The ${trapType} on the ${objectNoun(this.assets.strings, target.itemId)}${this.assets.strings.get(1, 0x168)}`);
+          }
+        }
         break;
       case "name-enchantment":
-        if (target) this.show(lookAtObjectText(this.assets.strings, target));
+        if (target) this.showNameEnchantment(target);
         break;
       case "detect-monster":
-        this.show(`${this.world.critterCount} creatures remain on this level.`);
+        this.showMonsterActivity(0x2d, 10);
         break;
       case "flame-wind":
       case "tremor":
       case "confusion":
-        this.world.affectCrittersInRadius(
+        if (definition.effect === "tremor") {
+          this.world.spawnTremor(this.camera);
+          this.callbacks.shakeScreen?.(0x28);
+          this.callbacks.playSound?.(0x12);
+          break;
+        }
+        if (definition.effect === "flame-wind") {
+          const direction = this.camera.getWorldDirection(new THREE.Vector3());
+          const tiles = sourceFlameWindTiles(
+            this.camera.position.x,
+            -this.camera.position.z,
+            direction.x,
+            direction.z,
+          );
+          this.world.spawnAnimoOnTiles(tiles, 2);
+          this.world.affectObjectsOnTiles(
+            tiles,
+            (object) => this.world.attackObject(object, this.diceRoll(10, 6), undefined, 0x0b),
+          );
+          break;
+        }
+        for (const object of this.world.crittersInSourceDirectionalSpellArea(
           this.camera.position.x,
           -this.camera.position.z,
-          4,
-          (object) => {
-            if (definition.effect === "confusion" && object.mobile) object.mobile.goal = 8;
-            else this.world.attackObject(object, definition.effect === "flame-wind" ? 16 : 8, 40);
-          },
-        );
+          this.camera.rotation.y,
+          this.diceRoll(3, 4),
+        )) {
+          if (object.mobile && sourceAttitudeSpellTransition(
+              "confusion",
+              object.mobile,
+              this.sourceSpellAffectsTarget(object, 3),
+          )) this.world.spawnAnimoAtObject(object, 7);
+        }
         break;
       case "reveal":
-        this.world.revealNearby(this.camera.position.x, -this.camera.position.z, 4);
+        {
+          let remaining = this.diceRoll(3, 4);
+          for (const object of this.world.objectsInSourceDirectionalSpellArea(
+            this.camera.position.x,
+            -this.camera.position.z,
+            this.camera.rotation.y,
+          )) {
+            if (!this.activation.revealLookTrigger(object)) continue;
+            remaining -= 1;
+            if (remaining <= 0) break;
+          }
+        }
         break;
       default:
         break;
     }
     this.callbacks.worldChanged();
+  }
+
+  private prepareInventoryObjectGraph(object: LevelObject): LevelObject[] {
+    const visited = new Set<LevelObject>();
+    const prepare = (candidate: LevelObject): LevelObject[] => {
+      if (visited.has(candidate)) return [];
+      visited.add(candidate);
+      captureSourceObjectMagic(candidate, this.assets.level.objectTable);
+      if (!this.assets.objectProperties[candidate.itemId]?.isContainer) return [];
+      const contents = containerContents(this.assets.level, candidate);
+      this.inventory.registerContainer(candidate, contents);
+      for (const child of contents) prepare(child);
+      return contents;
+    };
+    return prepare(object);
+  }
+
+  private quaffPotion(object: LevelObject): void {
+    if (!this.inventory.allObjects().includes(object)) {
+      this.show(this.assets.strings.get(1, 152));
+      return;
+    }
+    captureSourceObjectMagic(object, this.assets.level.objectTable);
+    this.show(this.assets.strings.get(1, 240));
+    if (object.sourceDamageTrap) {
+      if (object.sourceDamageTrap.poison) this.callbacks.poisonPlayer?.(object.sourceDamageTrap.damage);
+      else this.callbacks.damagePlayer?.(object.sourceDamageTrap.damage);
+    } else if (object.sourceSpell) {
+      const spell = decodeObjectSpell(object.sourceSpell.encodedLink, object.sourceSpell.flags);
+      if (spell && this.beginSourceMagicObjectCast()) this.castSourceUseSpell(spell);
+    }
+    this.inventory.consume(object);
+    this.render();
+  }
+
+  private useWand(object: LevelObject): void {
+    if (!this.inventory.allObjects().includes(object)) {
+      this.show(this.assets.strings.get(1, 152));
+      return;
+    }
+    captureSourceObjectMagic(object, this.assets.level.objectTable);
+    this.show(this.assets.strings.get(1, 215));
+    const spell = object.sourceSpell
+      ? decodeObjectSpell(object.sourceSpell.encodedLink, object.sourceSpell.flags)
+      : undefined;
+    if (!spell) return;
+    if (!this.beginSourceMagicObjectCast()) return;
+    const charge = spendWandCharge(object, this.nextRandom);
+    if (charge.cast) {
+      this.callbacks.playSound?.(16);
+      this.castSourceUseSpell(spell);
+    }
+    if (charge.cracked) {
+      this.show(this.assets.strings.get(1, 125));
+      object.itemId += 4;
+      object.specialLink = 0;
+      object.enchanted = false;
+      object.sourceSpell = undefined;
+    }
+    this.render();
+  }
+
+  private castSourceUseSpell(spell: DecodedObjectSpell): boolean {
+    if (!this.playerMagicAllowed()) return true;
+    const definition = sourceObjectSpellDefinition(spell);
+    if (definition?.target === "target") {
+      this.pendingSpell = definition;
+      this.pendingSpellManaCost = 0;
+      return true;
+    }
+    if (definition?.target === "duration") {
+      this.applySourceDuration(
+        definition.effect,
+        sourceSpellDurationFromMinor(spell.minor, this.nextRandom),
+      );
+      return true;
+    }
+    if (definition) {
+      this.executeSpell(definition, undefined);
+      return true;
+    }
+    return this.executeSourceObjectSpell(spell);
+  }
+
+  private beginSourceMagicObjectCast(): boolean {
+    const timing = sourceMagicObjectCastTiming(
+      this.elapsedGameSeconds,
+      this.nextMagicObjectCastTime,
+    );
+    this.nextMagicObjectCastTime = timing.nextCastTime;
+    if (!timing.cast) this.callbacks.playSound?.(0x15);
+    return timing.cast;
+  }
+
+  private decrementSourceUseSpellCharge(object: LevelObject): void {
+    const spell = object.sourceSpell;
+    const linkedIndex = spell?.linkedObjectIndex;
+    if (!spell || linkedIndex === undefined || spell.charges === undefined) return;
+    const linked = this.assets.level.objectTable[linkedIndex];
+    if (spell.charges > 0) {
+      spell.charges -= 1;
+      if (linked) linked.quality = spell.charges;
+      return;
+    }
+    if (Math.floor(this.nextRandom() * 10) >= 4) return;
+    if (linked) {
+      if (!this.inventory.removeObject(linked)) {
+        if (object.specialLink === linkedIndex) {
+          object.specialLink = linked.next;
+        } else {
+          const visited = new Set<number>();
+          let index = object.specialLink;
+          while (index !== 0 && !visited.has(index)) {
+            visited.add(index);
+            const previous = this.assets.level.objectTable[index];
+            if (!previous) break;
+            if (previous.next === linkedIndex) {
+              previous.next = linked.next;
+              break;
+            }
+            index = previous.next;
+          }
+        }
+      }
+      releaseLevelObject(this.assets.level, linked);
+    }
+    object.sourceSpell = undefined;
+  }
+
+  private executeSourceObjectSpell(spell: DecodedObjectSpell): boolean {
+    if (spell.kind === "special") {
+      if (spell.major === 13 && spell.minor === 3) {
+        if (this.activation.resetBullfrogPuzzle()) {
+          this.show(this.assets.strings.get(1, 193));
+          this.callbacks.worldChanged();
+        } else {
+          this.show(this.assets.strings.get(1, 191));
+        }
+        return true;
+      }
+      if (spell.major === 13 && spell.minor === 5) {
+        this.show(this.assets.strings.get(1, 228));
+        this.activeSpellEffects.set("hallucination", SOURCE_HALLUCINATION_DURATION);
+        this.callbacks.applyPlayerSpellEffect?.("hallucination", SOURCE_HALLUCINATION_DURATION);
+        return true;
+      }
+      this.show(this.assets.strings.get(1, 271));
+      return false;
+    }
+
+    switch (spell.index) {
+      case 2:
+        return this.launchSourceMagicProjectile(0x17);
+      case 15:
+        return this.launchSourceMagicProjectile(0x15);
+      case 24:
+        return this.launchSourceMagicProjectile(0x14);
+      case 49:
+        return this.launchSourceMagicProjectile(0x16);
+      case 21:
+      case 25:
+      case 26: {
+        const target = spell.index === 26
+          ? this.world.target(this.camera, 8)?.object
+          : this.world.firstCritterInSourceClass7Area(
+              this.camera.position.x,
+              -this.camera.position.z,
+              this.camera.rotation.y,
+            );
+        if (!target) {
+          if (spell.index === 26) this.show(this.assets.strings.get(1, 152));
+          return spell.index !== 26;
+        }
+        if (spell.index === 21) {
+          if (target.mobile) this.world.spawnAnimoAtObject(target, 7, 7);
+          this.world.attackObject(target, this.diceRoll(5, 4), undefined, 0x13);
+          this.callbacks.worldChanged();
+        } else if (spell.index === 25) {
+          if (isSourceUndead(this.assets.objectProperties, target.itemId)) {
+            this.world.attackObject(target, 100, undefined, 3);
+            this.callbacks.worldChanged();
+          }
+        } else {
+          this.showNameEnchantment(target);
+        }
+        return true;
+      }
+      case 31: {
+        const tiles = this.world.sourceClass6SpellTileSelections(
+          this.camera.position.x,
+          -this.camera.position.z,
+          this.camera.rotation.y,
+          this.diceRoll(3, 4),
+        );
+        this.world.spawnAnimoOnTiles(tiles, 5);
+        for (const { tileX, tileY } of tiles) {
+          this.world.affectObjectsInSourceTile(tileX, tileY, (target) => {
+            this.world.attackObject(target, this.diceRoll(6, 5), undefined, 3);
+          });
+        }
+        this.callbacks.worldChanged();
+        return true;
+      }
+      case 40:
+      case 45:
+        this.world.affectCrittersInRadius(
+          this.camera.position.x,
+          -this.camera.position.z,
+          4,
+          (target) => {
+            if (spell.index === 40 && target.mobile && sourceAttitudeSpellTransition(
+              "confusion",
+              target.mobile,
+              this.sourceSpellAffectsTarget(target, 3),
+            )) {
+              this.world.spawnAnimoAtObject(target, 7);
+            } else if (spell.index === 45) {
+              this.world.attackObject(target, this.diceRoll(10, 6), undefined, 0x0b);
+            }
+          },
+        );
+        this.callbacks.worldChanged();
+        return true;
+      case 48:
+        for (const target of this.world.crittersInSourceDirectionalSpellArea(
+          this.camera.position.x,
+          -this.camera.position.z,
+          this.camera.rotation.y,
+          this.diceRoll(3, 4),
+        )) {
+          if (target.mobile && sourceAttitudeSpellTransition(
+            "paralyze",
+            target.mobile,
+            this.sourceSpellAffectsTarget(target, 3),
+          )) this.world.spawnAnimoAtObject(target, 7);
+        }
+        this.callbacks.worldChanged();
+        return true;
+      case 38: {
+        const summoned = this.world.summonPlayerMonster(this.camera, this.playerSkills[9] ?? 0);
+        if (!summoned) this.show(this.assets.strings.get(1, 277));
+        else this.callbacks.worldChanged();
+        return summoned !== undefined;
+      }
+      case 51:
+        this.callbacks.restoreMana?.(3);
+        return true;
+      case 52:
+        this.callbacks.restoreMana?.(9);
+        return true;
+      default:
+        this.show(this.assets.strings.get(1, 271));
+        return false;
+    }
+  }
+
+  private applySourceDuration(effect: string, duration: number): void {
+    this.activeSpellEffects.set(effect, duration);
+    this.callbacks.applyPlayerSpellEffect?.(effect, duration);
+    if (["light", "night-vision", "daylight"].includes(effect)) this.updateLightLevel();
+  }
+
+  private launchSourceMagicProjectile(itemId: number, direction?: THREE.Vector3): boolean {
+    const damage = this.assets.specificObjectProperties.rangedProjectiles[itemId - 0x10]?.damage ?? 1;
+    const playerHeight = this.assets.objectProperties[0x7f]?.height ?? 0x17;
+    const heightAdjustment = this.callbacks.playerProjectileCameraAdjustment?.(playerHeight) ?? 0;
+    return this.world.launchPlayerProjectile(
+      this.camera,
+      itemId,
+      damage,
+      100,
+      undefined,
+      heightAdjustment,
+      direction ?? this.callbacks.playerProjectileDirection?.(),
+    ) !== undefined;
+  }
+
+  private pointerProjectileDirection(screenPoint?: THREE.Vector2): THREE.Vector3 | undefined {
+    if (!screenPoint) return this.callbacks.playerProjectileDirection?.();
+    this.camera.updateMatrixWorld();
+    return new THREE.Vector3(screenPoint.x, screenPoint.y, 0.5)
+      .unproject(this.camera)
+      .sub(this.camera.position)
+      .normalize();
+  }
+
+  private sourceSpellAffectsTarget(target: LevelObject, damageType: number): boolean {
+    const scaleFlags = this.assets.objectProperties[target.itemId]?.damageScaleFlags ?? 0;
+    return sourceScaledDamage(1, scaleFlags, damageType, this.nextRandom) !== 0;
+  }
+
+  private diceRoll(count: number, sides: number): number {
+    return sourceDiceRoll(count, sides, this.nextRandom);
   }
 
   private pickup(object: LevelObject, quantity?: number): void {
@@ -920,9 +2715,7 @@ export class InteractionController {
       return;
     }
     const originalQuantity = inventoryObjectQuantity(object);
-    const initialContents = this.assets.objectProperties[object.itemId]?.isContainer
-      ? containerContents(this.assets.level, object)
-      : [];
+    const initialContents = this.prepareInventoryObjectGraph(object);
     const result = quantity === undefined || quantity >= originalQuantity
       ? this.inventory.pickupWorld(object, initialContents)
       : this.inventory.pickupWorldQuantity(object, quantity);
@@ -936,7 +2729,8 @@ export class InteractionController {
       this.show(this.assets.strings.get(1, 96));
       return;
     }
-    this.show(lookAtObjectText(this.assets.strings, this.inventory.hand ?? object));
+    if (object.itemId === 0x126) this.moonstoneLevel = 0;
+    this.show(sourcePunctuatedLookText(lookAtObjectText(this.assets.strings, this.inventory.hand ?? object)));
     this.activation.notify("pickup", object);
     this.render();
   }
@@ -960,8 +2754,10 @@ export class InteractionController {
       mana: this.mana,
       maximumMana: this.maximumMana,
       poisoned: this.poisoned,
+      poisonStrength: this.poisonStrength,
       name: this.playerName,
       classIndex: this.playerClassIndex,
+      gender: this.playerGender,
       level: this.playerLevel,
       strength: this.playerStrength,
       dexterity: this.playerDexterity,
@@ -969,42 +2765,95 @@ export class InteractionController {
       experience: this.playerExperience,
       trainingPoints: this.playerTrainingPoints,
       skills: this.playerSkills,
+      foodLevel: this.foodLevel,
+      elapsedGameSeconds: this.elapsedGameSeconds,
     };
     const services: ConversationServices = {
       playerItems: () => this.inventory.allObjects(),
       npcItems: (npc) => this.npcInventory(npc),
+      npcItemsChanged: (npc) => this.syncNpcInventory(npc),
+      objectByIndex: (listIndex) => this.assets.level.objectTable[listIndex],
+      floorHeightAtTile: (tileX, tileY) =>
+        tileAt(this.assets.level, tileX, tileY)?.floorHeight,
+      objectPositionChanged: (item, previous) => {
+        this.world.repositionObject(item, previous);
+        this.callbacks.worldChanged();
+      },
       addPlayerItem: (item) => {
+        this.prepareInventoryObjectGraph(item);
         const result = this.inventory.addObject(item);
+        if (result === "merged") releaseLevelObject(this.assets.level, item);
         return result === "placed" || result === "merged";
       },
       removePlayerItem: (item) => this.inventory.removeObject(item),
-      createNpcItem: (npc, itemId) => {
+      splitPlayerItemForTransfer: (item, quantity) =>
+        this.inventory.splitPlayerTransferQuantity(item, quantity),
+      takeNpcItemToHand: (item) => this.inventory.pickupWorld(
+        item,
+        containerContents(this.assets.level, item),
+      ) as "picked-up" | "hand-occupied" | "too-heavy",
+      createNpcItem: (npc, itemId, options) => {
         const item = this.createConversationObject(itemId);
-        this.npcInventory(npc).push(item);
+        if (options?.quality !== undefined) item.quality = options.quality & 0x3f;
+        const inventory = this.npcInventory(npc);
+        const stackTarget = options?.merge
+          ? sourceConversationStackTarget(item, inventory)
+          : undefined;
+        if (stackTarget) {
+          stackTarget.specialLink += item.specialLink;
+          releaseLevelObject(this.assets.level, item);
+          this.syncNpcInventory(npc);
+          return stackTarget;
+        }
+        inventory.push(item);
+        this.syncNpcInventory(npc);
         return item;
       },
+      deleteNpcItem: (_npc, item) => releaseLevelObject(this.assets.level, item),
       placeNpcItem: (npc, item, tileX, tileY) => {
         const inventory = this.npcInventory(npc);
         const index = inventory.indexOf(item);
         if (index >= 0) inventory.splice(index, 1);
-        this.world.createObject(item, tileX, tileY);
+        this.syncNpcInventory(npc);
+        const playerPosition = this.callbacks.playerMapPosition?.();
+        const placeAtPlayer = tileX < 0;
+        const placed = placeAtPlayer && playerPosition
+          ? this.world.placeConversationObjectAtPlayer(
+              item,
+              playerPosition.worldX,
+              playerPosition.mapY,
+              playerPosition.height ?? 0,
+            )
+          : !placeAtPlayer && tileX >= 1 && tileX < 64 && tileY >= 1 && tileY < 64 &&
+            this.world.placeConversationObjectAtTile(item, tileX, tileY);
+        if (placeAtPlayer) {
+          if (placed) this.callbacks.worldChanged();
+          return true;
+        }
+        if (!placed) return false;
         this.callbacks.worldChanged();
+        return true;
       },
       gronkDoor: (action, tileY, tileX) => {
         const door = this.world.doorAtTile(tileX, tileY);
         if (!door) return 0;
-        this.world.setDoorOpen(door, action === 0);
-        return door.quality === 0 ? 0 : 1;
+        const opening = sourceGronkDoorOpenState(
+          action,
+          this.world.isDoorOpen(door) ?? false,
+        );
+        if (opening !== undefined) this.world.setDoorOpen(door, opening);
+        return 1;
       },
       removeTalker: (npc) => {
-        this.world.removeFromWorld(npc);
+        this.world.deleteObject(npc);
         this.callbacks.worldChanged();
       },
-      setRaceAttitude: (_npc, attitude, race) => {
+      setRaceAttitude: (npc, radius, attitude, race) => {
         for (const candidate of this.assets.level.objects) {
-          if (!candidate.mobile || candidate.itemId < 0x40 || candidate.itemId >= 0x80) continue;
           const category = this.assets.specificObjectProperties.critters[candidate.itemId - 0x40]?.category;
-          if (category === race) candidate.mobile.attitude = attitude & 3;
+          if (sourceRaceAttitudeApplies(npc, candidate, radius, race, category)) {
+            candidate.mobile!.attitude = attitude & 3;
+          }
         }
       },
       setAttitude: (attitude, whoAmI) => {
@@ -1020,7 +2869,59 @@ export class InteractionController {
         return updated;
       },
       objectValue: (item) => this.assets.objectProperties[item.itemId]?.monetaryValue ?? 0,
+      objectRenderType: (item) => this.assets.objectProperties[item.itemId]?.renderType ?? 0,
+      gameVariable: (index) => this.activation.gameVariable(index),
+      setGameVariable: (index, value) => this.activation.setGameVariable(index, value),
+      questVariable: (index) => this.activation.questVariable(index),
+      setQuestVariable: (index, value) => this.activation.setQuestVariable(index, value),
+      identifyObject: (item, loreCheck) => {
+        captureSourceObjectMagic(item, this.assets.level.objectTable);
+        const suffix = sourceEnchantmentSuffix(item);
+        const cursed = isSourceObjectCursed(item);
+        const poisonSuffix = item.sourceDamageTrap?.poison ? suffix : undefined;
+        return sourceObjectDescription(
+          this.assets.strings,
+          this.assets.objectProperties,
+          item,
+          {
+            magical: loreCheck === 2 && Boolean(suffix || cursed),
+            cursed: loreCheck === 3 && cursed,
+            suffix: loreCheck === 3 ? suffix : poisonSuffix,
+          },
+        );
+      },
+      tradeProfile: (npc) => {
+        const property = this.assets.specificObjectProperties.critters[npc.itemId - 0x40];
+        return {
+          threshold: property?.tradeThreshold ?? 0,
+          patience: property?.tradePatience ?? 0,
+          appraisal: property?.tradeAppraisal ?? 0,
+          level: property?.conversationLevel ?? npc.mobile?.level ?? 0,
+          vitality: property?.vitality ?? npc.mobile?.hitPoints ?? 0,
+          arms: property?.attackChanceToHit[0] ?? 0,
+          power: (property?.strength ?? 0) + (property?.spellPower ?? 0),
+        };
+      },
+      weaponDrawn: () => this.mode === "attack" ? 1 : 0,
+      commitPlayerUpdate: (update) => {
+        this.vitality = update.vitality;
+        this.mana = update.mana;
+        this.poisonStrength = update.poisonStrength;
+        this.poisoned = update.poisonStrength !== 0;
+        this.foodLevel = update.foodLevel;
+        this.playerExperience += update.experienceDelta;
+        this.callbacks.conversationPlayerUpdate?.(update);
+      },
       transcriptLineCount: (text) => this.wrapConversationText(text, 161).length,
+      schedulePause: (milliseconds, resume) => {
+        globalThis.setTimeout(() => {
+          resume();
+          this.render();
+        }, milliseconds);
+      },
+      printMessage: (text) => this.show(text),
+      random: this.nextRandom,
+      reseedRandom: (seed) => this.callbacks.reseedRandom?.(seed),
     };
     const session = new ConversationSession(
       slot,
@@ -1039,6 +2940,7 @@ export class InteractionController {
       session.start();
       this.render();
     } catch (error) {
+      session.closeBarter();
       this.conversation = undefined;
       this.callbacks.conversationChanged?.(false);
       this.show(error instanceof Error ? error.message : String(error));
@@ -1050,15 +2952,51 @@ export class InteractionController {
     let inventory = this.npcInventories.get(npc);
     if (!inventory) {
       inventory = [...containerContents(this.assets.level, npc)];
+      if (npc.mobile && !npc.mobile.lootSpawned && npc.itemId !== 0x40) {
+        const property = this.assets.specificObjectProperties.critters[npc.itemId - 0x40];
+        if (property) {
+          for (const drop of sourceCritterLootDrops(
+            property,
+            this.assets.objectProperties,
+            this.assets.level.index,
+          )) {
+            const item = this.createConversationObject(drop.itemId);
+            item.quality = drop.quality;
+            item.specialLink = drop.quantity;
+            item.quantityFlag = sourceObjectUsesQuantity(
+              this.assets.objectProperties[drop.itemId]?.stackable,
+              drop.quantity,
+            );
+            inventory.push(item);
+          }
+          npc.mobile.lootSpawned = true;
+        }
+      }
       this.npcInventories.set(npc, inventory);
     }
     return inventory;
   }
 
+  private syncNpcInventory(npc: LevelObject): void {
+    const inventory = this.npcInventories.get(npc);
+    if (!inventory) return;
+    npc.specialLink = inventory[0]?.listIndex ?? 0;
+    for (let index = 0; index < inventory.length; index += 1) {
+      inventory[index]!.next = inventory[index + 1]?.listIndex ?? 0;
+    }
+  }
+
   private createConversationObject(itemId: number): LevelObject {
-    return {
-      listIndex: this.nextConversationObjectIndex--,
-      itemId: itemId & 0x1ff,
+    const normalizedItemId = itemId & 0x1ff;
+    const quantityFlag = sourceObjectUsesQuantity(
+      this.assets.objectProperties[normalizedItemId]?.stackable,
+      1,
+    );
+    const listIndex = allocateLevelObjectIndex(this.assets.level, false);
+    if (listIndex === undefined) throw new RangeError("The UW1 static object table has no free conversation slot");
+    const object: LevelObject = {
+      listIndex,
+      itemId: normalizedItemId,
       flags: 0,
       enchanted: false,
       doorDirection: false,
@@ -1070,19 +3008,29 @@ export class InteractionController {
       heading: 0,
       next: 0,
       owner: 0,
-      specialLink: 1,
+      specialLink: quantityFlag ? 1 : 0,
       quality: 40,
       hidden: false,
-      quantityFlag: true,
+      quantityFlag,
     };
+    registerLevelObject(this.assets.level, object, false);
+    return object;
   }
 
   private closeConversation(): void {
     if (!this.conversation) return;
     if (this.conversation.state !== "ended") this.conversation.finish();
+    this.conversation.closeBarter();
     this.conversation = undefined;
+    if (this.temporaryConversationNpc) {
+      this.world.deleteObject(this.temporaryConversationNpc);
+      this.temporaryConversationNpc = undefined;
+    }
     this.conversationDraft = "";
     this.callbacks.conversationChanged?.(false);
+    const afterConversation = this.afterTemporaryConversation;
+    this.afterTemporaryConversation = undefined;
+    afterConversation?.();
     this.render();
   }
 
@@ -1091,8 +3039,296 @@ export class InteractionController {
     this.talk(object);
   }
 
+  startTemporaryConversation(whoAmI: number, afterConversation?: () => void): void {
+    if (this.conversation) return;
+    const listIndex = allocateLevelObjectIndex(this.assets.level, true);
+    if (listIndex === undefined) return;
+    const object: LevelObject = {
+      listIndex,
+      itemId: 0x40,
+      flags: 0,
+      enchanted: false,
+      doorDirection: false,
+      tileX: -1,
+      tileY: -1,
+      x: 0,
+      y: 0,
+      z: 0,
+      heading: 0,
+      next: 0,
+      owner: 0,
+      specialLink: 0,
+      quality: 0,
+      hidden: true,
+      quantityFlag: false,
+      mobile: {
+        hitPoints: 1,
+        goal: 10,
+        goalTarget: 0,
+        level: 0,
+        targetZHeight: 0,
+        targetX: 0,
+        targetY: 0,
+        swingChargeIndex: 0,
+        spawnedCritter: true,
+        powerful: false,
+        talkedTo: false,
+        attitude: 3,
+        homeX: 0,
+        homeY: 0,
+        npcHeading: 0,
+        hunger: 0,
+        whoAmI: whoAmI & 0xff,
+      },
+    };
+    registerLevelObject(this.assets.level, object, false);
+    this.temporaryConversationNpc = object;
+    this.afterTemporaryConversation = afterConversation;
+    this.talk(object);
+    if (!this.conversation) {
+      this.world.deleteObject(object);
+      this.temporaryConversationNpc = undefined;
+      this.afterTemporaryConversation = undefined;
+      afterConversation?.();
+    }
+  }
+
+  handleCritterDeath(object: LevelObject): void {
+    const inventory = this.npcInventories.get(object);
+    if (inventory) {
+      const worldX = object.tileX + (object.x + 1) / 8;
+      const mapY = object.tileY + (object.y + 1) / 8;
+      for (const item of inventory) {
+        if (item.listIndex > 0 && this.assets.level.objectTable[item.listIndex] === item) {
+          this.world.dropObjectAt(worldX, mapY, item);
+          continue;
+        }
+        const created = this.world.createObject(item, object.tileX, object.tileY);
+        if (created) this.world.dropObjectAt(worldX, mapY, created);
+      }
+      inventory.length = 0;
+      object.specialLink = 0;
+      this.npcInventories.delete(object);
+    }
+    const whoAmI = object.mobile?.whoAmI;
+    if (whoAmI === undefined) return;
+    applySourceUw1DeathQuestFlags(this.conversationStorage.questFlags, whoAmI);
+    if (whoAmI !== 0xe7) return;
+    this.activation.deactivateMoveTriggersAt(0x17, 0x38);
+    this.world.removeCrittersByIdentity(new Set([0xde, 0xd1, 0xd8, 0xd2, 0xdc, 0xd5, 0xd4, 0xd3, 0xdd]));
+    const cutscene = this.callbacks.playSourceCutscene?.(2);
+    if (cutscene) void cutscene.catch((error: unknown) => console.error("Tybal death cutscene failed", error));
+  }
+
+  handleCritterFatalHit(object: LevelObject): number | undefined {
+    const mobile = object.mobile;
+    if (!mobile) return undefined;
+    const result = sourceUw1FatalNpcResult(mobile.whoAmI, mobile.specialDeathState ?? 0);
+    if (!result) return undefined;
+    mobile.specialDeathState = result.specialDeathState;
+    if (result.awardExperience > 0) this.callbacks.grantExperience?.(result.awardExperience);
+    if (mobile.whoAmI === 0x16) {
+      mobile.goal = 8;
+      mobile.goalTarget = 0;
+      mobile.attitude = 2;
+    }
+    this.startConversation(object);
+    return result.health;
+  }
+
+  handleLevelEnter(levelIndex: number): void {
+    if (levelIndex === 6 && !this.tybalOrbDestroyed) {
+      this.callbacks.tybalManaChanged?.("enter");
+    }
+  }
+
+  handleLevelExit(levelIndex: number): void {
+    if (levelIndex === 6 && !this.tybalOrbDestroyed) {
+      this.callbacks.tybalManaChanged?.("exit");
+    }
+  }
+
+  handleProjectileHit(projectile: LevelObject, target: LevelObject): boolean {
+    if (projectile.itemId !== 0x112 || target.itemId !== 0x117) return false;
+    return this.destroyTybalOrb(projectile, target, true);
+  }
+
+  handleProjectileLanded(object: LevelObject): void {
+    const remaining = sourceUw1TalismanSacrifice(
+      this.assets.level.index,
+      object.tileX,
+      object.tileY,
+      object.itemId,
+      this.garamonBuried,
+      this.conversationStorage.questFlags[36] ?? 0,
+    );
+    if (remaining === undefined || !this.world.deleteObject(object)) return;
+    this.conversationStorage.questFlags[36] = remaining;
+    this.callbacks.playSound?.(4);
+    this.callbacks.worldChanged();
+    if (remaining === 0) {
+      this.show(this.assets.strings.get(1, 0x116));
+      this.callbacks.launchIntoVoid?.();
+    }
+    this.render();
+  }
+
+  handleWorldObjectBroken(object: LevelObject): void {
+    this.activation.notify("use", object);
+    if (this.assets.objectProperties[object.itemId]?.isContainer) {
+      spillSourceWorldContainer(
+        this.assets.level,
+        object,
+        (child, worldX, mapY) => this.world.dropObjectAt(worldX, mapY, child),
+        () => { this.activation.notify("use", object); },
+        this.nextRandom,
+        true,
+      );
+      this.world.refreshObject(object);
+    }
+  }
+
   private use(object: LevelObject): void {
-    if (this.activation.useObject(object, this.inventory.hand, this.inventory.allObjects())) return;
+    if (this.repairInProgress) return;
+    let notifyUse = true;
+    let objectSpellHandled = false;
+    let fallbackSpell: DecodedObjectSpell | undefined;
+    if (!this.useTool && sourceObjectAllowsUseSpell(object.itemId)) {
+      captureSourceObjectMagic(object, this.assets.level.objectTable);
+      fallbackSpell = object.sourceSpell
+        ? decodeObjectSpell(object.sourceSpell.encodedLink, object.sourceSpell.flags)
+        : undefined;
+    }
+    try {
+    if (this.useTool) {
+      const tool = this.useTool;
+      this.useTool = undefined;
+      if (tool.itemId === 0xd7) this.useAnvilOn(object);
+      else if (tool.itemId === 0xd8) this.usePoleOn(object);
+      else if (tool.itemId === 0xe7) this.useKeyOfInfinityOn(object);
+      else if (isSourceKeyItemId(tool.itemId)) this.useKeyOn(tool, object);
+      else if (tool.itemId === 0x127) this.useSpikeOn(tool, object);
+      else if (tool.itemId === 0x128) this.useRockHammerOn(object);
+      else if (tool.itemId === 0x12d) this.useOilOn(object);
+      else if (tool.itemId >= 0xc2 && tool.itemId <= 0xc6) this.useBonesOn(tool, object);
+      else if (tool.itemId === 0x112) this.destroyTybalOrb(tool, object, false);
+      else if (tool.itemId === 0x101) this.useLockpickOn(tool, object);
+      this.render();
+      return;
+    }
+    if (this.activation.handlesUseDirectly(object)) {
+      notifyUse = false;
+      if (this.activation.useObject(object, this.inventory.hand, this.inventory.allObjects())) return;
+    }
+    if (object.itemId === 0xd7) {
+      this.useTool = object;
+      this.show(`Use ${objectNoun(this.assets.strings, object.itemId)} on?`);
+      this.render();
+      return;
+    }
+    if ((isSourceKeyItemId(object.itemId) ||
+      [0xd8, 0xe7, 0x101, 0x112, 0x127, 0x128, 0x12d].includes(object.itemId) ||
+      (object.itemId >= 0xc2 && object.itemId <= 0xc6)) &&
+      this.inventory.allObjects().includes(object)) {
+      this.useTool = object;
+      this.show(
+        object.itemId === 0x127
+          ? this.assets.strings.get(1, 0x82)
+          : object.itemId === 0x101
+            ? this.assets.strings.get(1, 8)
+            : isSourceKeyItemId(object.itemId)
+              ? this.assets.strings.get(1, 7)
+              : `Use ${objectNoun(this.assets.strings, object.itemId)} on?`,
+      );
+      this.render();
+      return;
+    }
+    if (object.itemId === 0x125 && this.inventory.allObjects().includes(object)) {
+      this.useLeeches(object);
+      return;
+    }
+    if (object.itemId === 0x114 && this.inventory.allObjects().includes(object)) {
+      this.useExplodingBook(object);
+      return;
+    }
+    if (object.itemId === 0x115 && this.inventory.allObjects().includes(object)) {
+      this.useIncense(object);
+      return;
+    }
+    if ((object.itemId === 0x123 || object.itemId === 0x124) &&
+      this.inventory.allObjects().includes(object)) {
+      this.instrument = { itemId: object.itemId, notes: "" };
+      this.show(this.assets.strings.get(1, 250));
+      return;
+    }
+    if (object.itemId === 0x12e) {
+      objectSpellHandled = true;
+      this.useFountain(object);
+      return;
+    }
+    if (object.itemId === 0x12f && !this.inventory.allObjects().includes(object)) {
+      this.show(this.assets.strings.get(1, 0x112));
+      return;
+    }
+    if (object.itemId === 0x12b && this.inventory.allObjects().includes(object)) {
+      this.useFishingPole();
+      return;
+    }
+    if (object.itemId === 0x121) {
+      this.useBedroll();
+      return;
+    }
+    if (object.itemId === 0x122 && this.inventory.allObjects().includes(object)) {
+      this.useSilverSeed(object);
+      return;
+    }
+    if (object.itemId === 0x1ca) {
+      this.useSilverTree(object);
+      return;
+    }
+    if (object.itemId === 0x1c9) {
+      const fountain = this.assets.level.objects.find((candidate) =>
+        candidate.itemId === 0x12e &&
+        candidate.tileX === object.tileX &&
+        candidate.tileY === object.tileY &&
+        !candidate.hidden);
+      if (fountain) this.useFountain(fountain);
+      return;
+    }
+    if (object.itemId >= 0x164 && object.itemId <= 0x166) {
+      this.lookAtSourceClass5Model(object, true);
+      return;
+    }
+    if (object.itemId === 0x157) {
+      this.beginShrineMantra();
+      return;
+    }
+    if (object.itemId === 0x11b && this.inventory.allObjects().includes(object)) {
+      this.consumeSpecialFood(object, 64, 235);
+      return;
+    }
+    if ([0xce, 0xcf, 0xd9].includes(object.itemId) && this.inventory.allObjects().includes(object)) {
+      const food = sourceHeadFoodEffect(object.itemId);
+      if (food && food !== "normal-use") {
+        this.consumeSpecialFood(object, food.nutrition, food.stringIndex);
+        return;
+      }
+    }
+    if (isWorkingWand(object.itemId)) {
+      objectSpellHandled = true;
+      this.useWand(object);
+      return;
+    }
+    if (isBrokenWand(object.itemId)) {
+      this.show(this.assets.strings.get(1, 152));
+      return;
+    }
+    if (isPotion(object.itemId)) {
+      objectSpellHandled = true;
+      this.quaffPotion(object);
+      if (object.sourceDamageTrap) notifyUse = false;
+      return;
+    }
     if (object.itemId >= 0x90 && object.itemId <= 0x97) {
       this.useLightSource(object);
       return;
@@ -1108,23 +3344,779 @@ export class InteractionController {
       return;
     }
     if (object.itemId === 0x13b) {
-      this.openMap();
+      if (this.inventory.allObjects().includes(object)) this.openMap();
       return;
     }
-    if (object.itemId >= 0x130 && object.itemId <= 0x13f && this.readObject(object)) return;
+    if (object.itemId >= 0x130 && object.itemId <= 0x13f) {
+      objectSpellHandled = true;
+      if (this.useReadableObject(object)) return;
+    }
     if (this.assets.objectProperties[object.itemId]?.isContainer) {
-      this.open(object);
+      if (this.inventory.allObjects().includes(object)) {
+        this.open(object);
+      } else {
+        const result = spillSourceWorldContainer(
+          this.assets.level,
+          object,
+          (child, worldX, mapY) => this.world.dropObjectAt(worldX, mapY, child),
+          () => { this.activation.notify("use", object); },
+        );
+        if (result.locked) {
+          this.show(`The ${objectNoun(this.assets.strings, object.itemId)} is locked.`);
+        } else {
+          this.world.refreshObject(object);
+          this.callbacks.worldChanged();
+          this.render();
+        }
+      }
       return;
     }
-    this.show(this.assets.strings.get(1, 152));
+    if (object.itemId >= 0x140 && object.itemId <= 0x17f) return;
+    } finally {
+      if (notifyUse) this.activation.notify("use", object);
+      if (fallbackSpell && !objectSpellHandled) {
+        if (this.beginSourceMagicObjectCast()) {
+          this.callbacks.playSound?.(16);
+          this.castSourceUseSpell(fallbackSpell);
+          this.decrementSourceUseSpellCharge(object);
+        }
+        this.render();
+      }
+    }
   }
 
-  beginAttack(): boolean {
+  private useLeeches(object: LevelObject): void {
+    const nextVitality = sourceLeechVitality(this.vitality, this.nextRandom);
+    this.callbacks.setPlayerVitality?.(nextVitality);
+    if (this.poisoned) {
+      this.callbacks.curePoison?.();
+      this.show(this.assets.strings.get(1, 224));
+    }
+    this.inventory.consume(object);
+    this.callbacks.flashViewport?.(0xa8, 0.2);
+    this.render();
+  }
+
+  private useBedroll(): void {
+    const result = this.callbacks.sleepWithBedroll?.();
+    if (!result || result === "unsafe-terrain") {
+      this.show(this.assets.strings.get(1, 0x14));
+      return;
+    }
+    if (result === "enemies-nearby") {
+      this.show(this.assets.strings.get(1, 0x0e));
+      return;
+    }
+    const sleeping = [
+      this.assets.strings.get(1, 0x0f),
+      this.assets.strings.get(1, 0x10),
+    ];
+    if (!result.completed) {
+      this.show(sleeping.join("\n"));
+      return;
+    }
+    if (result.starved) sleeping.push(this.assets.strings.get(1, 0x11));
+    const waking = this.assets.strings.get(1, 0x13 - result.foodFactor);
+    const stage = sourceUw1DreamStage(
+      this.conversationStorage.questFlags[37] ?? 0,
+      this.assets.level.index,
+      result.foodFactor,
+      this.garamonBuried,
+      this.nextRandom,
+    );
+    if (stage === undefined) {
+      this.callbacks.flashViewport?.(1, 2);
+      this.show([...sleeping, waking].join("\n"));
+      return;
+    }
+    this.conversationStorage.questFlags[37] =
+      (this.conversationStorage.questFlags[37] ?? 0) ^ (1 << stage);
+    this.show(sleeping.join("\n"));
+    const dream = this.callbacks.playSourceCutscene?.(0x18 + stage);
+    if (!dream) {
+      this.show([...sleeping, waking].join("\n"));
+      return;
+    }
+    void dream.then(() => this.show(waking)).catch((error: unknown) => {
+      console.error("Dream cutscene failed", error);
+      this.show(waking);
+    });
+  }
+
+  private useSilverTree(tree: LevelObject): void {
+    if (this.inventory.hand || !this.world.deleteObject(tree)) return;
+    this.show(this.assets.strings.get(1, 9));
+    const seed = this.createConversationObject(0x122);
+    seed.doorDirection = true;
+    if (this.inventory.pickupWorld(seed) !== "picked-up") {
+      releaseLevelObject(this.assets.level, seed);
+      return;
+    }
+    this.silverTreeLevel = 0;
+    this.callbacks.worldChanged();
+    this.render();
+  }
+
+  private useBonesOn(bones: LevelObject, target: LevelObject): void {
+    const result = sourceBonesUseResult(bones, target);
+    if (result === "no-effect") {
+      this.show(this.assets.strings.get(1, 132));
+      return;
+    }
+    if (result === "garamon-wrong-grave") {
+      this.show(this.assets.strings.get(1, 259));
+      return;
+    }
+    this.inventory.consume(bones);
+    if (result === "ordinary-buried") {
+      this.show(this.assets.strings.get(1, 134));
+      this.render();
+      return;
+    }
+    target.specialLink = 0x222;
+    this.garamonBuried = true;
+    this.callbacks.worldChanged();
+    this.render();
+    this.startTemporaryConversation(27, () => {
+      const trigger = this.assets.level.objects.find((candidate) =>
+        candidate.itemId === 0x1a0 && candidate.tileX === 54 && candidate.tileY === 52);
+      if (trigger) this.activation.activateMoveTrigger(trigger);
+      this.callbacks.worldChanged();
+    });
+  }
+
+  private destroyTybalOrb(rock: LevelObject, orb: LevelObject, rockIsInWorld: boolean): boolean {
+    if (this.assets.level.index !== 6 || this.tybalOrbDestroyed || orb.itemId !== 0x117) return false;
+    if (!rockIsInWorld) {
+      const worldX = orb.tileX + (orb.x + 1) / 8;
+      const mapY = orb.tileY + (orb.y + 1) / 8;
+      if (!this.world.dropObjectAt(worldX, mapY, rock)) return false;
+      if (!this.inventory.removeObject(rock)) {
+        this.world.removeFromWorld(rock);
+        return false;
+      }
+    }
+    if (!this.world.deleteObject(orb)) return false;
+    this.tybalOrbDestroyed = true;
+    this.callbacks.tybalManaChanged?.("destroy");
+    this.callbacks.playSound?.(4);
+    this.show(this.assets.strings.get(1, 133));
+    this.callbacks.worldChanged();
+    this.render();
+    return true;
+  }
+
+  private usePoleOn(target: LevelObject): void {
+    if (!isSourcePoleSwitch(target.itemId, !this.inventory.allObjects().includes(target))) {
+      this.show(this.assets.strings.get(1, 158));
+      return;
+    }
+    this.show(this.assets.strings.get(1, 157));
+    this.activation.useObject(target, undefined, this.inventory.allObjects(), false);
+  }
+
+  private useKeyOfInfinityOn(target: LevelObject): void {
+    if (this.inventory.allObjects().includes(target) || target.specialLink === 0) return;
+    this.activation.notify("open", target);
+  }
+
+  private useExplodingBook(object: LevelObject): void {
+    this.show("The book explodes in your face!");
+    this.callbacks.cursePlayer?.(3);
+    this.callbacks.flashViewport?.(0xa8, 0.1);
+    this.conversationStorage.questFlags[8] = 1;
+    this.inventory.consume(object);
+    this.render();
+  }
+
+  private useIncense(object: LevelObject): void {
+    const vision = sourceIncenseVision(this.incenseCounter, this.nextRandom);
+    this.incenseCounter = vision.counter;
+    object.itemId = 0xd5;
+    const cutscene = this.callbacks.playSourceCutscene?.(vision.cutsceneNumber);
+    if (cutscene) void cutscene.catch((error: unknown) => console.error("Incense cutscene failed", error));
+    this.render();
+  }
+
+  private stopInstrument(): void {
+    const instrument = this.instrument;
+    if (!instrument) return;
+    this.instrument = undefined;
+    this.show(this.assets.strings.get(1, 251));
+    const position = this.callbacks.playerMapPosition?.();
+    if (!position || !sourceCupOfWonderPuzzle(
+      instrument.itemId,
+      instrument.notes,
+      position.levelIndex,
+      Math.floor(position.worldX),
+      Math.floor(position.mapY),
+      this.gotCupOfWonder,
+    )) return;
+    const cup = this.createConversationObject(174);
+    if (this.inventory.pickupWorld(cup) !== "picked-up") {
+      this.show(this.assets.strings.get(1, 246));
+      return;
+    }
+    this.gotCupOfWonder = true;
+    this.show(this.assets.strings.get(1, 136));
+    this.render();
+  }
+
+  private useFountain(object: LevelObject): void {
+    captureSourceObjectMagic(object, this.assets.level.objectTable);
+    if (object.sourceSpell) {
+      const spell = decodeObjectSpell(object.sourceSpell.encodedLink, object.sourceSpell.flags);
+      if (spell) {
+        this.castSourceUseSpell(spell);
+        this.show(this.assets.strings.get(1, spell.major === 4 ? 249 : 237));
+        return;
+      }
+    }
+    if (object.quality !== 0) this.show(this.assets.strings.get(1, 237));
+  }
+
+  private useFishingPole(): void {
+    const direction = this.camera.getWorldDirection(new THREE.Vector3());
+    const targetX = this.camera.position.x + direction.x * 1.375;
+    const targetY = -this.camera.position.z - direction.z * 1.375;
+    const tileX = Math.floor(targetX);
+    const tileY = Math.floor(targetY);
+    const tile = tileX >= 0 && tileX < 64 && tileY >= 0 && tileY < 64
+      ? this.assets.level.tiles[tileY * 64 + tileX]
+      : undefined;
+    const playerHeight = (this.callbacks.playerMapPosition?.().height ?? 0) / HEIGHT_SCALE;
+    const result = tile && tile.type !== TileType.Solid
+      ? sourceFishingResult(tile.isWater, playerHeight, tile.floorHeight, this.nextRandom)
+      : "cannot-fish";
+    if (result === "cannot-fish") {
+      this.show(this.assets.strings.get(1, 101));
+      return;
+    }
+    if (result === "no-luck") {
+      this.show(this.assets.strings.get(1, 100));
+      return;
+    }
+    const fish = this.createConversationObject(182);
+    if (this.inventory.pickupWorld(fish) !== "picked-up") {
+      this.show(this.assets.strings.get(1, 102));
+      return;
+    }
+    this.show(this.assets.strings.get(1, 99));
+    this.render();
+  }
+
+  private useSilverSeed(seed: LevelObject): void {
+    const position = this.callbacks.playerMapPosition?.();
+    if (!position || position.levelIndex === 8) {
+      this.show(this.assets.strings.get(1, 10));
+      return;
+    }
+    const direction = this.camera.getWorldDirection(new THREE.Vector3());
+    const targetX = position.worldX + direction.x * 1.375;
+    const targetY = position.mapY - direction.z * 1.375;
+    const tileX = Math.floor(targetX);
+    const tileY = Math.floor(targetY);
+    const tile = tileX >= 0 && tileX < 64 && tileY >= 0 && tileY < 64
+      ? this.assets.level.tiles[tileY * 64 + tileX]
+      : undefined;
+    if (!tile || tile.type !== TileType.Open || !sourceSilverSeedTerrain(tile.floorTexture)) {
+      this.show(this.assets.strings.get(1, 10));
+      return;
+    }
+    const localX = Math.max(0, Math.min(7, Math.floor((targetX - tileX) * 8)));
+    const localY = Math.max(0, Math.min(7, Math.floor((targetY - tileY) * 8)));
+    const tree = this.createConversationObject(0x1ca);
+    tree.x = localX;
+    tree.y = localY;
+    tree.z = tile.floorHeight;
+    tree.owner = 13;
+    if (!this.world.dropObjectAt(targetX, targetY, tree)) {
+      releaseLevelObject(this.assets.level, tree);
+      this.show(this.assets.strings.get(1, 10));
+      return;
+    }
+    tree.x = localX;
+    tree.y = localY;
+    tree.z = tile.floorHeight;
+    this.world.refreshObject(tree);
+    this.silverTreeLevel = position.levelIndex + 1;
+    this.inventory.consume(seed);
+    this.show(this.assets.strings.get(1, 12));
+    this.callbacks.worldChanged();
+    this.render();
+  }
+
+  private createWard(): void {
+    const direction = this.camera.getWorldDirection(new THREE.Vector3());
+    const randomAngle = (sourceRandomModulo(this.nextRandom, 26) - 13) * Math.PI * 2 / 256;
+    const xDirection = direction.x * Math.cos(randomAngle) + direction.z * Math.sin(randomAngle);
+    const zDirection = direction.z * Math.cos(randomAngle) - direction.x * Math.sin(randomAngle);
+    const targetX = this.camera.position.x + xDirection * 1.125;
+    const targetY = -this.camera.position.z - zDirection * 1.125;
+    const tileX = Math.floor(targetX);
+    const tileY = Math.floor(targetY);
+    const tile = tileX >= 0 && tileX < 64 && tileY >= 0 && tileY < 64
+      ? this.assets.level.tiles[tileY * 64 + tileX]
+      : undefined;
+    if (!tile || tile.type === TileType.Solid) {
+      this.show(this.assets.strings.get(1, 271));
+      return;
+    }
+    const ward = this.createConversationObject(0x1a0);
+    ward.flags = 0;
+    ward.enchanted = true;
+    ward.doorDirection = true;
+    ward.quantityFlag = true;
+    ward.quality = tileX;
+    ward.owner = tileY;
+    if (this.world.dropObjectAt(targetX, targetY, ward)) this.callbacks.worldChanged();
+    else releaseLevelObject(this.assets.level, ward);
+  }
+
+  private updateWards(): boolean {
+    const wards = this.assets.level.objects.filter((object) =>
+      object.itemId === 0x1a0 &&
+      object.enchanted &&
+      object.doorDirection &&
+      object.quantityFlag &&
+      !object.hidden &&
+      !this.world.isRemovedFromWorld(object));
+    for (const ward of wards) {
+      const worldX = ward.tileX + (ward.x + 0.5) / 8;
+      const mapY = ward.tileY + (ward.y + 0.5) / 8;
+      const target = this.world.critterNear(worldX, mapY, 0.5);
+      if (!target) continue;
+      const direction = sourceDirectionStringOffset(
+        Math.floor(this.camera.position.x),
+        Math.floor(-this.camera.position.z),
+        target.tileX,
+        target.tileY,
+      );
+      this.show(
+        this.assets.strings.get(1, 245) +
+        this.assets.strings.get(1, 36 + direction),
+      );
+      const casting = Math.max(1, this.playerSkills[9] ?? 0);
+      this.world.attackObject(target, 3 + sourceRandomModulo(this.nextRandom, casting));
+      this.world.deleteObject(ward);
+      this.callbacks.worldChanged();
+      return true;
+    }
+    return false;
+  }
+
+  private updateGlowingRock(): boolean {
+    const carried = this.inventory.allObjects();
+    const recipient = sourceGlowingRockRecipient(carried, this.inventory.hand);
+    if (!recipient) return false;
+    const rock = this.world.objectNear(
+      0x129,
+      this.camera.position.x,
+      -this.camera.position.z,
+      0.4,
+    );
+    if (!rock) return false;
+    if (recipient.itemId === 0x129) {
+      recipient.quantityFlag = true;
+      recipient.specialLink = inventoryObjectQuantity(recipient) + 1;
+    } else {
+      recipient.specialLink = (recipient.specialLink + 1) & 0x3ff;
+    }
+    if (!this.world.deleteObject(rock)) return false;
+    this.callbacks.worldChanged();
+    return true;
+  }
+
+  private beginShrineMantra(): void {
+    this.configurePromptInput("text", "Mantra");
+    this.mantraPrompt = true;
+    this.show("Chant the mantra");
+    this.quantityInput.value = "";
+    this.quantityInput.hidden = false;
+    this.quantityInput.focus();
+  }
+
+  private submitMantra(): void {
+    const chant = this.quantityInput.value.trim().toUpperCase();
+    this.cancelMantra();
+    let mantra = -1;
+    for (let index = 0; index < 26; index += 1) {
+      if (this.assets.strings.get(2, 51 + index).trim().toUpperCase() === chant) {
+        mantra = index;
+        break;
+      }
+    }
+    if (mantra < 0) {
+      this.show(this.assets.strings.get(1, 25));
+      return;
+    }
+    if (mantra < 20) {
+      this.advanceShrineSkill(mantra);
+      return;
+    }
+    this.processSpecialMantra(mantra - 20);
+  }
+
+  private cancelMantra(): void {
+    this.mantraPrompt = false;
+    this.quantityInput.hidden = true;
+    this.configurePromptInput("number", "Quantity");
+    this.canvas.focus();
+  }
+
+  private advanceShrineSkill(skillIndex: number): void {
+    if (this.playerTrainingPoints <= 0) {
+      this.show(this.assets.strings.get(1, 24));
+      return;
+    }
+    const first = this.improveShrineSkill(skillIndex);
+    const second = this.improveShrineSkill(skillIndex);
+    if (!first && !second) {
+      this.show(this.assets.strings.get(1, 27));
+      return;
+    }
+    this.spendShrineTrainingPoint();
+    this.show(
+      this.assets.strings.get(1, 26) + " " +
+      this.assets.strings.get(1, 28) +
+      this.assets.strings.get(2, 31 + skillIndex),
+    );
+    this.render();
+  }
+
+  private improveShrineSkill(skillIndex: number): boolean {
+    const result = sourceShrineSkillIncrease(
+      skillIndex,
+      this.playerSkills[skillIndex] ?? 0,
+      this.playerStrength,
+      this.playerDexterity,
+      this.playerIntelligence,
+      this.nextRandom,
+    );
+    if (!result.improved) return false;
+    const skills = [...this.playerSkills];
+    skills[skillIndex] = this.callbacks.playerSkillChanged?.(skillIndex, result.value) ?? result.value;
+    this.playerSkills = skills;
+    return true;
+  }
+
+  private spendShrineTrainingPoint(): void {
+    if (this.callbacks.spendTrainingPoint?.() === false) return;
+    this.playerTrainingPoints = Math.max(0, this.playerTrainingPoints - 1);
+  }
+
+  private processSpecialMantra(mantra: number): void {
+    if (mantra === 0) {
+      if (this.gotCupOfWonder) return;
+      const position = this.callbacks.playerMapPosition?.();
+      if (!position) return;
+      const direction = sourceDirectionStringOffset(
+        Math.floor(position.worldX),
+        Math.floor(position.mapY),
+        24,
+        45,
+      );
+      const levelText = position.levelIndex === 2
+        ? "very near"
+        : this.assets.strings.get(1, position.levelIndex + 49);
+      this.show(
+        this.assets.strings.get(1, 35) +
+        this.assets.strings.get(1, 36 + direction) +
+        ` and ${levelText}`,
+      );
+      return;
+    }
+    if (mantra === 1) {
+      if (!this.gotKeyOfTruth) {
+        const key = this.createConversationObject(0xe1);
+        if (this.inventory.pickupWorld(key) === "picked-up") this.gotKeyOfTruth = true;
+      }
+      this.show(this.assets.strings.get(1, 30));
+      this.render();
+      return;
+    }
+    if (mantra === 2) return;
+    const group = mantra === 3
+      ? { base: 0, count: 7, attempts: 3 }
+      : mantra === 4
+        ? { base: 7, count: 3, attempts: 2 }
+        : { base: 10, count: 10, attempts: 4 };
+    if (this.playerTrainingPoints <= 0) {
+      this.show(this.assets.strings.get(1, 24));
+      return;
+    }
+    const improved: number[] = [];
+    for (let attempt = 0; attempt < group.attempts; attempt += 1) {
+      const skill = group.base + sourceRandomModulo(this.nextRandom, group.count);
+      if (this.improveShrineSkill(skill)) improved.push(skill);
+    }
+    if (improved.length === 0) {
+      this.show(this.assets.strings.get(1, 24));
+      return;
+    }
+    this.spendShrineTrainingPoint();
+    const names = improved.map((skill) => this.assets.strings.get(2, 31 + skill).trim());
+    const list = names.length === 1
+      ? names[0]!
+      : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+    this.show(`${this.assets.strings.get(1, 29)}${list}`);
+    this.render();
+  }
+
+  private consumeSpecialFood(object: LevelObject, nutrition: number, stringIndex: number): void {
+    if (!this.callbacks.consumeFood(nutrition, object.itemId)) {
+      this.show(this.assets.strings.get(1, 126));
+      return;
+    }
+    this.show(this.assets.strings.get(1, stringIndex));
+    this.inventory.consume(object);
+    this.render();
+  }
+
+  private useSpikeOn(spike: LevelObject, target: LevelObject): void {
+    const isWorldObject = !this.inventory.allObjects().includes(target);
+    if (!isWorldObject || target.itemId < 0x140 || target.itemId > 0x14f) {
+      this.show(this.assets.strings.get(1, 152));
+      return;
+    }
+    if (this.world.isDoorOpen(target) ?? target.itemId >= 0x148) {
+      this.show(this.assets.strings.get(1, 0x80));
+      return;
+    }
+    target.owner = 63;
+    this.show(this.assets.strings.get(1, 0x81));
+    this.inventory.consume(spike);
+    this.callbacks.worldChanged();
+  }
+
+  private useLockpickOn(lockpick: LevelObject, target: LevelObject): void {
+    const door = target.itemId >= 0x140 && target.itemId <= 0x14f;
+    if (door && this.world.isDoorOpen(target)) {
+      this.show(this.assets.strings.get(1, 6));
+      return;
+    }
+    const lock = this.activation.lockFor(target);
+    if (!lock) {
+      this.show(this.assets.strings.get(1, 3));
+      return;
+    }
+    if ((lock.flags & 1) === 0) {
+      this.show(this.assets.strings.get(1, 122));
+      return;
+    }
+    const result = sourceLockpickAttempt(
+      this.playerSkills[16] ?? 0,
+      this.playerDexterity,
+      lock.z,
+      this.nextRandom,
+    );
+    if (result === "success") {
+      this.activation.unlockWithSpell(target);
+      if (door) this.activation.useObject(target, undefined, this.inventory.allObjects(), false);
+      this.callbacks.playSound?.(0x13);
+      this.show(this.assets.strings.get(1, 121));
+      this.callbacks.worldChanged();
+      return;
+    }
+    if (result === "break") {
+      this.inventory.consume(lockpick);
+      this.show("You broke your pick.");
+      this.render();
+      return;
+    }
+    this.show(this.assets.strings.get(1, 120));
+  }
+
+  private useKeyOn(key: LevelObject, target: LevelObject): void {
+    const door = target.itemId >= 0x140 && target.itemId <= 0x14f;
+    const lock = this.activation.lockFor(target);
+    const action = sourceExplicitKeyAction(
+      key.owner,
+      lock,
+      door,
+      door && (this.world.isDoorOpen(target) ?? false),
+    );
+    if (action === "already-open") {
+      this.show(this.assets.strings.get(1, 6));
+      return;
+    }
+    if (action === "no-lock") {
+      this.show(this.assets.strings.get(1, 3));
+      return;
+    }
+    if (action === "wrong-key") {
+      this.show(this.assets.strings.get(1, 2));
+      return;
+    }
+    if (!lock) return;
+    if (action === "lock") {
+      lock.flags |= 1;
+      this.show(this.assets.strings.get(1, 4));
+    } else {
+      this.activation.unlockWithSpell(target);
+      if (action === "unlock-open") {
+        this.activation.useObject(target, undefined, this.inventory.allObjects(), false);
+      }
+      this.show(this.assets.strings.get(1, 5));
+    }
+    this.callbacks.worldChanged();
+  }
+
+  private useRockHammerOn(target: LevelObject): void {
+    const isWorldObject = !this.inventory.allObjects().includes(target);
+    const fragment = isWorldObject
+      ? sourceRockHammerFragment(target.itemId, this.nextRandom)
+      : undefined;
+    if (!fragment) {
+      this.show(this.assets.strings.get(1, 132));
+      return;
+    }
+    const created = this.world.createObject({
+      ...target,
+      listIndex: 0,
+      itemId: fragment.itemId,
+      next: 0,
+      specialLink: fragment.quantity,
+      quantityFlag: fragment.quantity > 1,
+      hidden: false,
+      mobile: undefined,
+    }, target.tileX, target.tileY);
+    if (!created) return;
+    this.world.deleteObject(target);
+    this.show(this.assets.strings.get(1, 135));
+    this.callbacks.worldChanged();
+  }
+
+  private useOilOn(target: LevelObject): void {
+    if (!this.inventory.allObjects().includes(target)) {
+      this.show(this.assets.strings.get(1, 177));
+      return;
+    }
+    if (target.itemId === 0xcc || target.itemId === 0xcd) {
+      if (inventoryObjectQuantity(target) > 1) {
+        target.specialLink = inventoryObjectQuantity(target) - 1;
+        target.quality = 40;
+        const torch = this.createConversationObject(0x91);
+        torch.quality = 40;
+        if (this.inventory.pickupWorld(torch) !== "picked-up") {
+          target.specialLink += 1;
+          this.show(this.assets.strings.get(1, 246));
+          return;
+        }
+        this.show(this.assets.strings.get(1, 181));
+        return;
+      }
+      target.itemId = 0x91;
+      target.quality = 40;
+      this.show(this.assets.strings.get(1, 181));
+      return;
+    }
+    if (target.itemId === 0x94 || target.itemId === 0x95) {
+      this.show(this.assets.strings.get(1, target.itemId === 0x94 ? 178 : 182));
+      return;
+    }
+    if (target.itemId !== 0x90 && target.itemId !== 0x91) {
+      this.show(this.assets.strings.get(1, 177));
+      return;
+    }
+    if (inventoryObjectQuantity(target) > 1) {
+      const previousQuantity = inventoryObjectQuantity(target);
+      target.specialLink = previousQuantity - 1;
+      const splitLight = this.createConversationObject(target.itemId);
+      splitLight.quality = target.quality;
+      if (this.inventory.pickupWorld(splitLight) !== "picked-up") {
+        target.specialLink = previousQuantity;
+        this.show(this.assets.strings.get(1, 246));
+        return;
+      }
+      this.refuelLight(splitLight);
+      return;
+    }
+    this.refuelLight(target);
+  }
+
+  private refuelLight(target: LevelObject): void {
+    const stringOffset = target.itemId === 0x90 ? 0 : 4;
+    if (target.quality === 63) {
+      this.show(this.assets.strings.get(1, 180 + stringOffset));
+      return;
+    }
+    target.quality = Math.min(target.quality + 32, 63);
+    this.show(this.assets.strings.get(1, 179 + stringOffset));
+  }
+
+  private useAnvilOn(object: LevelObject): void {
+    if (!this.inventory.allObjects().includes(object)) return;
+    const durability = sourceObjectDurability(object, this.assets.specificObjectProperties);
+    if (durability < 0) {
+      this.show(this.assets.strings.get(1, 142));
+      return;
+    }
+    const repairSkill = this.playerSkills[14] ?? 0;
+    const difficulty = repairDifficultyIndex(durability, repairSkill);
+    const prompt = this.assets.strings.get(1, 216) +
+      this.assets.strings.get(1, 219 + difficulty) +
+      this.assets.strings.get(1, 217) +
+      objectNoun(this.assets.strings, object.itemId) +
+      this.assets.strings.get(1, 218);
+    this.requestConfirmation(prompt, (confirmed) => {
+      if (confirmed) this.beginRepair(object, durability, repairSkill);
+    });
+  }
+
+  private beginRepair(object: LevelObject, durability: number, repairSkill: number): void {
+    if (!this.inventory.allObjects().includes(object)) return;
+    const seconds = repairDurationSeconds(durability, repairSkill, object.quality);
+    const attempt = repairObjectSkillCheck(
+      repairSkill,
+      object.quality,
+      durability,
+      this.nextRandom,
+    );
+    this.repairInProgress = true;
+    this.render();
+    const playCutscene = this.callbacks.playRepairCutscene?.() ?? Promise.resolve();
+    void playCutscene
+      .catch((error: unknown) => console.error("Repair cutscene failed", error))
+      .then(() => this.finishRepair(object, seconds, attempt));
+  }
+
+  private finishRepair(
+    object: LevelObject,
+    seconds: number,
+    attempt: ReturnType<typeof repairObjectSkillCheck>,
+  ): void {
+    this.repairInProgress = false;
+    this.callbacks.advanceTime?.(seconds);
+    object.quality = attempt.quality;
+    const noun = objectNoun(this.assets.strings, object.itemId);
+    if (attempt.destroyed) {
+      if (this.inventory.removeObject(object)) releaseLevelObject(this.assets.level, object);
+      this.show(`${this.assets.strings.get(1, 140)}${noun}`);
+    } else {
+      const resultString = attempt.result === -1
+        ? 141
+        : attempt.result === 1
+          ? 143
+          : attempt.result === 2
+            ? 144
+            : attempt.result === 3
+              ? 145
+              : undefined;
+      if (resultString !== undefined) this.show(`${this.assets.strings.get(1, resultString)}${noun}`);
+    }
+    this.updateLightLevel();
+    this.render();
+  }
+
+  beginAttack(screenPoint?: THREE.Vector2): boolean {
+    if (this.pendingSpell) return true;
     if (this.mode !== "attack") return false;
     if (this.weaponAnimation && !this.attackCharging) return true;
     if (this.attackCharging) return true;
-    const equippedWeapon = this.inventory.equipmentObject("rightHand") ??
-      this.inventory.equipmentObject("leftHand");
+    this.attackScreenPoint = screenPoint?.clone();
+    this.attackStrike = sourceAttackStrikeForScreenY(screenPoint?.y);
+    const equippedWeapon = this.primaryHandObject();
     if (equippedWeapon && equippedWeapon.itemId >= 0x18 && equippedWeapon.itemId < 0x20) {
       this.attackCharging = true;
       this.attackCharge = 0;
@@ -1134,7 +4126,6 @@ export class InteractionController {
     }
     const weapon = this.equippedMeleeWeapon();
     const familyFrame = weapon.skill === 3 ? 0 : weapon.skill === 4 ? 28 : weapon.skill === 5 ? 56 : 84;
-    this.attackStrike = Math.floor(Math.random() * 3);
     const strikeOffset = [0, 9, 18][this.attackStrike]!;
     this.weaponAnimation = {
       frames: [0, 1, 2, 3].map((offset) => familyFrame + strikeOffset + offset),
@@ -1149,11 +4140,12 @@ export class InteractionController {
     return true;
   }
 
-  releaseAttack(): boolean {
+  releaseAttack(screenPoint?: THREE.Vector2): boolean {
     if (this.mode !== "attack" || !this.attackCharging) return false;
     this.attackCharging = false;
-    const equippedWeapon = this.inventory.equipmentObject("rightHand") ??
-      this.inventory.equipmentObject("leftHand");
+    const attackScreenPoint = screenPoint ?? this.attackScreenPoint;
+    this.attackScreenPoint = undefined;
+    const equippedWeapon = this.primaryHandObject();
     if (equippedWeapon && equippedWeapon.itemId >= 0x18 && equippedWeapon.itemId < 0x20) {
       const property = this.assets.specificObjectProperties.rangedWeapons[equippedWeapon.itemId - 0x18];
       const ammunition = property?.ammunitionItemId === undefined
@@ -1171,10 +4163,15 @@ export class InteractionController {
         property.ammunitionItemId,
         property.damage,
         this.attackCharge,
-        ((this.playerSkills[0] ?? 0) >> 1) +
-          (this.playerSkills[6] ?? 0) +
-          Math.floor(this.playerDexterity / 7) + 7,
+        this.playerSkills[6] ?? 0,
+        this.callbacks.playerProjectileCameraAdjustment?.(
+          this.assets.objectProperties[0x7f]?.height ?? 0x17,
+        ) ?? 0,
+        this.pointerProjectileDirection(attackScreenPoint),
+        property.motionType,
       )) {
+        const releaseSound = sourceRangedReleaseSound(equippedWeapon.itemId);
+        if (releaseSound !== undefined) this.callbacks.playSound?.(releaseSound);
         this.inventory.consume(ammunition);
         this.render();
       }
@@ -1183,47 +4180,139 @@ export class InteractionController {
 
     const weapon = this.equippedMeleeWeapon();
     const equippedMelee = equippedWeapon?.itemId !== undefined && equippedWeapon.itemId < 0x10;
+    if (equippedMelee) captureSourceObjectMagic(equippedWeapon, this.assets.level.objectTable);
+    const enchantment = sourceWeaponEnchantmentBonus(equippedMelee ? equippedWeapon : undefined);
     const strikeDamage = [weapon.slash, weapon.bash, weapon.stab][this.attackStrike]!;
-    const strengthContribution = Math.floor(this.playerStrength / (equippedMelee ? 9 : 6));
-    const baseDamage = strengthContribution + strikeDamage;
-    const attackTarget = this.world.target(this.camera)?.object;
+    const baseDamage = sourcePlayerMeleeMaximumDamage(
+      this.playerStrength,
+      this.playerSkills[2] ?? 0,
+      strikeDamage,
+      enchantment.damage,
+      equippedMelee,
+    );
+    const attackTarget = this.playerMeleeStrike(attackScreenPoint)?.value;
     const flank = attackTarget?.mobile
       ? flankingBonus(this.compassHeading >> 1, attackTarget.heading)
       : 0;
-    const chargedDamage = chargeDamage(
-      damageRoll(baseDamage),
-      this.attackCharge,
-      weapon.minimumCharge,
-      weapon.maximumCharge,
-    ) + flank;
-    const attackScore = ((this.playerSkills[0] ?? 0) >> 1) +
-      (this.playerSkills[weapon.skill] ?? 0) +
-      Math.floor(this.playerDexterity / 7) + 7 + flank;
+    const weaponSkillIndex = weapon.skill >= 2 && weapon.skill < 6 ? weapon.skill : 2;
+    const attackScore = sourcePlayerMeleeAttackScore(
+      this.playerSkills[0] ?? 0,
+      this.playerSkills[weaponSkillIndex] ?? 0,
+      this.playerDexterity,
+      flank,
+      enchantment.accuracy,
+      this.playerDifficulty === 1,
+    );
     const familyFrame = weapon.skill === 3 ? 0 : weapon.skill === 4 ? 28 : weapon.skill === 5 ? 56 : 84;
     const strikeOffset = [4, 13, 22][this.attackStrike]!;
+    const finalChargePercent = this.attackCharge;
     this.weaponAnimation = {
       frames: [0, 1, 2, 3, 4].map((offset) => familyFrame + strikeOffset + offset),
       position: 0,
       elapsed: 0,
       holdLast: false,
     };
-    this.pendingAttack = { damage: chargedDamage, attackScore, remaining: 0.4 };
+    this.pendingAttack = {
+      damage: baseDamage,
+      attackScore,
+      damageResolver: (rollResult) => sourcePlayerMeleeDamage(
+        baseDamage,
+        finalChargePercent,
+        weapon.minimumCharge,
+        weapon.maximumCharge,
+        flank,
+        rollResult === SkillRollResult.CriticalSuccess,
+        this.nextRandom,
+      ),
+      remaining: 0.4,
+      screenPoint: attackScreenPoint?.clone(),
+    };
     this.render();
     return true;
   }
 
   private equippedMeleeWeapon() {
-    const equipped = this.inventory.equipmentObject("rightHand") ??
-      this.inventory.equipmentObject("leftHand");
+    const equipped = this.primaryHandObject();
     const weaponIndex = equipped && equipped.itemId < 0x10 ? equipped.itemId : 0x0f;
     return this.assets.specificObjectProperties.meleeWeapons[weaponIndex]!;
+  }
+
+  private primaryHandObject(): LevelObject | undefined {
+    return this.inventory.equipmentObject(this.playerHandedness === 0 ? "leftHand" : "rightHand");
+  }
+
+  private playerMeleeWeaponRadius(): number {
+    const playerProperty = this.assets.objectProperties[0x7f];
+    const weapon = this.primaryHandObject();
+    return weapon && weapon.itemId < 0x10
+      ? this.assets.objectProperties[weapon.itemId]?.radius ?? playerProperty?.radius ?? 2
+      : playerProperty?.radius ?? 2;
+  }
+
+  private playerMeleeStrike(screenPoint?: THREE.Vector2) {
+    const playerProperty = this.assets.objectProperties[0x7f];
+    const position = this.callbacks.playerMapPosition?.() ?? {
+      worldX: this.camera.position.x,
+      mapY: -this.camera.position.z,
+      height: this.camera.position.y - 20 * HEIGHT_SCALE,
+      levelIndex: this.assets.level.index,
+    };
+    const baseHeight = position.height ?? this.camera.position.y - 20 * HEIGHT_SCALE;
+    const candidates = this.assets.level.objects.flatMap((object) => {
+      const property = this.assets.objectProperties[object.itemId];
+      if (
+        object.tileX < 0 || object.tileY < 0 || object.hidden || this.world.isRemovedFromWorld(object) ||
+        (object.itemId >> 6) === 6 || !property || property.noCollision || property.height === 0
+      ) return [];
+      return [{
+        value: object,
+        x: object.tileX + (object.x + 1) / 8,
+        y: object.tileY + (object.y + 1) / 8,
+        zRaw: object.z,
+        heightRaw: property.height,
+        radiusRaw: property.radius,
+      }];
+    });
+    const heading = (Math.round(-this.camera.rotation.y / (Math.PI * 2) * 256) + 256) & 0xff;
+    return sourceClosestNpcMeleeStrike(
+      position.worldX,
+      position.mapY,
+      Math.round(baseHeight / HEIGHT_SCALE),
+      playerProperty?.height ?? 23,
+      heading,
+      sourceAttackSegmentForScreenPoint(screenPoint?.x, screenPoint?.y),
+      candidates,
+      this.playerMeleeWeaponRadius(),
+    );
+  }
+
+  private playerMeleeBodyPart(
+    object: LevelObject,
+    strikeBottomRaw: number,
+    strikeTopRaw: number,
+  ): number {
+    return sourceBodyPartHit(
+      object.z,
+      object.z + (this.assets.objectProperties[object.itemId]?.height ?? 0),
+      strikeBottomRaw,
+      strikeTopRaw,
+      this.nextRandom,
+    );
+  }
+
+  private wornArmourEnchantmentBonus(bodyPart: number): { protection: number; toughness: number } {
+    const slot = (bodyPart & 3) === 0 ? "chest" : (bodyPart & 3) === 3 ? "head" : undefined;
+    if (!slot) return { protection: 0, toughness: 0 };
+    const object = this.inventory.equipmentObject(slot);
+    if (!object) return { protection: 0, toughness: 0 };
+    captureSourceObjectMagic(object, this.assets.level.objectTable);
+    return sourceArmourEnchantmentBonuses(object);
   }
 
   private readyWeaponFrame(): number | undefined {
     if (this.mode !== "attack") return undefined;
     if (this.weaponAnimation) return this.weaponAnimation.frames[this.weaponAnimation.position];
-    const equippedWeapon = this.inventory.equipmentObject("rightHand") ??
-      this.inventory.equipmentObject("leftHand");
+    const equippedWeapon = this.primaryHandObject();
     if (!equippedWeapon) return 111;
     if (equippedWeapon.itemId >= 0x10) return undefined;
     const skill = this.assets.specificObjectProperties.meleeWeapons[equippedWeapon.itemId]?.skill;
@@ -1233,14 +4322,13 @@ export class InteractionController {
   private useLightSource(object: LevelObject): void {
     const carried = this.inventory.allObjects().includes(object);
     const lit = object.itemId >= 0x94;
-    if (!carried && !lit) return;
+    if (!carried) return;
     if (!lit && object.quality <= 0) {
       this.show(this.assets.strings.get(1, 124));
       return;
     }
     object.itemId += lit ? -4 : 4;
-    if (lit) this.lightTimers.delete(object);
-    else this.lightTimers.set(object, 30);
+    this.callbacks.playSound?.(16);
     this.world.refreshObject(object);
     this.updateLightLevel();
     this.render();
@@ -1248,7 +4336,15 @@ export class InteractionController {
 
   private updateLightLevel(): void {
     let brightness = 0;
-    for (const item of this.inventory.allObjects()) {
+    const sourceLightObjects = [
+      this.inventory.equipment.rightShoulder,
+      this.inventory.equipment.leftShoulder,
+      this.inventory.equipment.rightHand,
+      this.inventory.equipment.leftHand,
+      this.inventory.hand,
+    ];
+    for (const item of sourceLightObjects) {
+      if (!item) continue;
       if (item.itemId >= 0x94 && item.itemId <= 0x97) {
         brightness = Math.max(
           brightness,
@@ -1259,9 +4355,144 @@ export class InteractionController {
     if (this.activeSpellEffects.has("light")) brightness = Math.max(brightness, 3);
     if (this.activeSpellEffects.has("night-vision")) brightness = Math.max(brightness, 5);
     if (this.activeSpellEffects.has("daylight")) brightness = Math.max(brightness, 6);
-    const monochrome = this.activeSpellEffects.has("night-vision") && !this.activeSpellEffects.has("daylight");
+    const equipment = this.sourceEquipmentEffects;
+    brightness = Math.max(brightness, equipment.lightBrightness);
+    const monochrome = this.activeSpellEffects.has("night-vision") || equipment.monochromeVision;
     this.callbacks.lightChanged(brightness, monochrome);
     this.activeLightBrightness = brightness;
+  }
+
+  private get sourceEquipmentEffects(): SourceEquipmentEffects {
+    const effects = emptySourceEquipmentEffects();
+    for (const slot of SOURCE_MAGIC_EQUIPMENT_SLOTS) {
+      const object = this.inventory.equipmentObject(slot);
+      if (!object) continue;
+      captureSourceObjectMagic(object, this.assets.level.objectTable);
+      applySourceEquipmentEnchantment(effects, object);
+    }
+    return effects;
+  }
+
+  private syncEquippedCurses(triggerNew: boolean): void {
+    const current = new Set<LevelObject>();
+    for (const slot of SOURCE_MAGIC_EQUIPMENT_SLOTS) {
+      const object = this.inventory.equipmentObject(slot);
+      if (!object) continue;
+      captureSourceObjectMagic(object, this.assets.level.objectTable);
+      const effects = emptySourceEquipmentEffects();
+      applySourceEquipmentEnchantment(effects, object);
+      if (effects.curseDice.length === 0) continue;
+      current.add(object);
+      if (triggerNew && !this.equippedCursedObjects.has(object)) {
+        for (const dice of effects.curseDice) {
+          this.callbacks.cursePlayer?.(dice);
+          this.callbacks.flashViewport?.(0xa8, 0.1);
+        }
+      }
+    }
+    this.equippedCursedObjects = current;
+  }
+
+  private interactionTarget(
+    reachAction = false,
+    screenPoint?: THREE.Vector2,
+  ): ReturnType<WorldObjects["target"]> {
+    const telekinesis = this.activeSpellEffects.has("telekinesis") ||
+      this.sourceEquipmentEffects.telekinesis;
+    const requiresReachCheck = reachAction || this.mode === "pickup" || this.mode === "use";
+    const maximumDistance = telekinesis ? 8 : requiresReachCheck ? 3 : 3;
+    const target = this.world.target(
+      this.camera,
+      maximumDistance,
+      screenPoint,
+    );
+    if (!target) return undefined;
+    const surface = this.callbacks.worldSurfaceTarget?.(screenPoint, maximumDistance);
+    return surface && surface.distance + 0.01 < target.distance ? undefined : target;
+  }
+
+  private lookAtWorld(screenPoint?: THREE.Vector2): void {
+    const target = this.interactionTarget(false, screenPoint)?.object;
+    if (target) {
+      this.activation.notify("look", target);
+      if (isSourceSpikedDoor(target)) {
+        this.show(this.assets.strings.get(1, 0x83));
+      } else if (this.lookAtSourceClass5Model(target, false)) {
+        return;
+      } else if (this.assets.objectProperties[target.itemId]?.canBeLookedAt) {
+        this.show(sourcePunctuatedLookText(
+          this.inventoryObjectLookText(target, false, this.canReach(target)),
+        ));
+      }
+      return;
+    }
+    const surface = this.callbacks.worldSurfaceTarget?.(screenPoint, 3);
+    if (!surface) {
+      this.show(this.assets.strings.get(1, 154));
+      return;
+    }
+    const description = this.assets.strings.get(
+      10,
+      sourceTextureLookStringIndex(surface.kind, surface.textureIndex),
+    );
+    this.show(`${this.assets.strings.get(1, 260)}${description}.`);
+  }
+
+  private lookAtSourceClass5Model(object: LevelObject, fromUse: boolean): boolean {
+    if (object.itemId === 0x164) {
+      const stringIndex = sourceBridgeLookStringIndex(object.flags, this.assets.level.floorTextureMap);
+      this.show(stringIndex === undefined
+        ? this.assets.strings.get(1, 0xab)
+        : `${this.assets.strings.get(1, 260)}${this.assets.strings.get(10, stringIndex)}.`);
+      return true;
+    }
+    if (object.itemId === 0x165) {
+      const inscription = object.quantityFlag ? object.specialLink - 0x200 : object.quality;
+      this.show(
+        this.assets.strings.get(8, 0x160 + object.flags) +
+        this.assets.strings.get(8, inscription),
+      );
+      const still = this.callbacks.showGrave?.(object.specialLink);
+      if (still) void still.catch((error: unknown) => console.error("Gravestone image failed", error));
+      return true;
+    }
+    if (object.itemId === 0x166) {
+      const inscription = object.quantityFlag ? object.specialLink - 0x200 : object.quality;
+      this.show(
+        this.assets.strings.get(8, 0x170 + object.flags) +
+        this.assets.strings.get(8, inscription),
+      );
+      return true;
+    }
+    if (object.itemId === 0x16d) return true;
+    if (object.itemId !== 0x16e && object.itemId !== 0x16f) return false;
+    if (fromUse) return true;
+    const mappingIndex = object.owner < this.assets.level.wallTextureMap.length ? object.owner : 0;
+    const textureIndex = this.assets.level.wallTextureMap[mappingIndex] ?? 0;
+    this.show(
+      `${this.assets.strings.get(1, 260)}` +
+      `${this.assets.strings.get(10, sourceTextureLookStringIndex("wall", textureIndex))}.`,
+    );
+    if (textureIndex === 142) {
+      const still = this.callbacks.showSourceStill?.(0x100, this.assets.level.index);
+      if (still) void still.catch((error: unknown) => console.error("Abyss window image failed", error));
+    }
+    return true;
+  }
+
+  private canReach(target: LevelObject): boolean {
+    const telekinesis = this.activeSpellEffects.has("telekinesis") ||
+      this.sourceEquipmentEffects.telekinesis;
+    const usingPole = this.mode === "use" && this.useTool?.itemId === 0xd8;
+    const player = this.callbacks.playerMapPosition?.();
+    if (!player || player.height === undefined) return true;
+    return sourceCanReachObject(
+      target,
+      { worldX: player.worldX, mapY: player.mapY, height: player.height },
+      telekinesis ? 0 : usingPole ? 0x190 : 0x90,
+      this.callbacks.playerSwimCounter?.() ?? 0,
+      usingPole,
+    );
   }
 
   private consumeFood(object: LevelObject): void {
@@ -1293,13 +4524,12 @@ export class InteractionController {
                 : 5;
       this.show(`That ${objectNoun(this.assets.strings, object.itemId)}${this.assets.strings.get(1, 172 + qualityIndex)}`);
     }
-    if (!this.inventory.consume(object)) this.world.removeFromWorld(object);
+    if (!this.inventory.consume(object)) this.world.deleteObject(object);
     this.render();
   }
 
   private open(object: LevelObject): void {
     this.inventory.open(object, containerContents(this.assets.level, object));
-    this.activation.notify("open", object);
     this.render();
   }
 
@@ -1307,78 +4537,150 @@ export class InteractionController {
     return this.inventory.visiblePage();
   }
 
-  private handleSlot(index: number, mouseButton: number): void {
-    const object = this.inventory.visibleObject(index);
-    if (object?.itemId === 0x8f && this.placeHeldRuneInBag()) return;
-    if (this.mode === "look") {
-      if (object && object.itemId >= 0x130 && object.itemId <= 0x13f && this.readObject(object)) return;
-      this.show(object ? lookAtObjectText(this.assets.strings, object) : this.assets.strings.get(1, 154));
-      if (object) this.activation.notify("look", object);
-      return;
+  private conversationTradeHit(
+    x: number,
+    y: number,
+  ): { side: "player" | "npc"; slot: number } | undefined {
+    if (y < 9 || y >= 47) return undefined;
+    const row = y < 28 ? 0 : 1;
+    if (x >= 82 && x < 139) {
+      return { side: "npc", slot: row * 2 + (x < 111 ? 0 : 1) };
     }
-    if (this.mode === "use") {
-      if (object) this.use(object);
-      else this.show(this.assets.strings.get(1, 152));
-      return;
+    if (x >= 139 && x < 196) {
+      return { side: "player", slot: row * 2 + (x < 168 ? 0 : 1) };
     }
-    if (
-      mouseButton === 2 && this.mode === "pickup" && !this.inventory.hand &&
-      object && isInventoryStack(object)
-    ) {
-      this.requestQuantity(inventoryObjectQuantity(object), (quantity) => {
-        this.handleInventoryResult(this.inventory.takeVisibleQuantity(index, quantity));
-      });
-      return;
-    }
-
-    if (
-      this.mode === "default" && !this.inventory.hand && object &&
-      object.itemId === 0x13b
-    ) {
-      this.openMap();
-      return;
-    }
-    if (
-      this.mode === "default" && !this.inventory.hand && object &&
-      this.assets.objectProperties[object.itemId]?.isContainer
-    ) {
-      if (object.itemId === 0x8f) {
-        this.transitionPanel("runes");
-        return;
-      }
-      this.open(object);
-      return;
-    }
-    this.handleInventoryResult(this.inventory.interactVisible(index));
+    return undefined;
   }
 
-  private handleEquipment(slot: EquipmentSlot): void {
-    const object = this.inventory.equipmentObject(slot);
+  private placeHandInPlayerTradeSlot(slot: number): boolean {
+    const conversation = this.conversation;
+    if (!conversation) return false;
+    const object = this.inventory.takeHand();
+    if (!object) return false;
+    const result = conversation.placePlayerTradeObject(slot, object);
+    if (!result.placed) {
+      this.inventory.pickupWorld(object);
+      return false;
+    }
+    if (result.merged) releaseLevelObject(this.assets.level, result.merged);
+    if (result.displaced) {
+      const pickupResult = this.inventory.pickupWorld(result.displaced);
+      if (pickupResult !== "picked-up") {
+        conversation.takeTradeSlot("player", slot);
+        conversation.placePlayerTradeObject(slot, result.displaced);
+        this.inventory.pickupWorld(object);
+        this.handleInventoryResult(pickupResult);
+        return false;
+      }
+    }
+    this.syncEquippedCurses(true);
+    this.updateLightLevel();
+    this.render();
+    return true;
+  }
+
+  private inventoryHit(x: number, y: number): InventoryHit | undefined {
+    const equipmentArea = EQUIPMENT_HIT_AREAS.find((area) => (
+      x >= area.left && x <= area.right && y >= area.top && y <= area.bottom
+    ));
+    if (equipmentArea) return { kind: "equipment", slot: equipmentArea.slot };
+    const column = Math.floor((x - SLOT_LEFT) / SLOT_STEP_X);
+    const row = Math.floor((y - SLOT_TOP) / SLOT_STEP_Y);
+    if (
+      column < 0 || column >= 4 || row < 0 || row >= 2 ||
+      x >= SLOT_LEFT + column * SLOT_STEP_X + SLOT_WIDTH ||
+      y >= SLOT_TOP + row * SLOT_STEP_Y + SLOT_HEIGHT
+    ) return undefined;
+    return { kind: "slot", index: row * 4 + column };
+  }
+
+  private handleSlot(index: number, mouseButton: number): void {
+    const object = this.inventory.visibleObject(index);
+    if (this.pendingSpell) {
+      if (sourcePromptedTargetClick(object !== undefined) === "apply") this.castPendingSpellOn(object!);
+      else {
+        this.pendingSpell = undefined;
+        this.pendingSpellManaCost = 0;
+        this.render();
+      }
+      return;
+    }
+    if (this.useTool && sourcePromptedTargetClick(object !== undefined) === "cancel") {
+      this.useTool = undefined;
+      this.render();
+      return;
+    }
     if (object?.itemId === 0x8f && this.placeHeldRuneInBag()) return;
-    if (this.mode === "look") {
-      if (object && object.itemId >= 0x130 && object.itemId <= 0x13f && this.readObject(object)) return;
-      this.show(object ? lookAtObjectText(this.assets.strings, object) : this.assets.strings.get(1, 154));
+    if (this.inventory.hand) {
+      this.handleInventoryResult(this.inventory.interactVisible(index));
+      return;
+    }
+    const command = sourceInventorySlotCommand(this.mode, mouseButton);
+    if (command === "look") {
+      this.show(object
+        ? sourcePunctuatedLookText(this.inventoryObjectLookText(object))
+        : this.assets.strings.get(1, 154));
       if (object) this.activation.notify("look", object);
       return;
     }
-    if (this.mode === "use") {
+    if (command === "use") {
       if (object) this.use(object);
-      else this.show(this.assets.strings.get(1, 152));
       return;
     }
-    if (
-      this.mode === "default" && !this.inventory.hand && object &&
-      this.assets.objectProperties[object.itemId]?.isContainer
-    ) {
-      this.open(object);
+  }
+
+  private handleEquipment(slot: EquipmentSlot, mouseButton: number): void {
+    const object = this.inventory.equipmentObject(slot);
+    if (this.pendingSpell) {
+      if (sourcePromptedTargetClick(object !== undefined) === "apply") this.castPendingSpellOn(object!);
+      else {
+        this.pendingSpell = undefined;
+        this.pendingSpellManaCost = 0;
+        this.render();
+      }
       return;
     }
-    this.handleInventoryResult(this.inventory.interactEquipment(slot));
+    if (this.useTool && sourcePromptedTargetClick(object !== undefined) === "cancel") {
+      this.useTool = undefined;
+      this.render();
+      return;
+    }
+    if (object?.itemId === 0x8f && this.placeHeldRuneInBag()) return;
+    const hand = this.inventory.hand;
+    const headFood = slot === "head" && hand ? sourceHeadFoodEffect(hand.itemId) : undefined;
+    if (hand && headFood) {
+      if (headFood === "normal-use") this.use(hand);
+      else this.consumeSpecialFood(hand, headFood.nutrition, headFood.stringIndex);
+      return;
+    }
+    if (hand) {
+      this.handleInventoryResult(this.inventory.interactEquipment(slot));
+      return;
+    }
+    const command = sourceInventorySlotCommand(this.mode, mouseButton);
+    if (command === "look") {
+      this.show(object
+        ? sourcePunctuatedLookText(this.inventoryObjectLookText(object))
+        : this.assets.strings.get(1, 154));
+      if (object) this.activation.notify("look", object);
+      return;
+    }
+    if (command === "use") {
+      const primarySlot = this.playerHandedness === 0 ? "leftHand" : "rightHand";
+      if (slot === primarySlot && sourceEquippedSlotTogglesWeapon(object?.itemId)) {
+        this.setMode("attack");
+      } else if (object) {
+        this.use(object);
+      }
+      return;
+    }
   }
 
   private handleInventoryResult(result: InventoryResult): void {
     if (result === "does-not-fit") this.show(this.assets.strings.get(1, 248));
     if (result === "too-heavy") this.show(this.assets.strings.get(1, 95));
+    this.syncEquippedCurses(true);
+    this.updateLightLevel();
     this.render();
   }
 
@@ -1391,12 +4693,62 @@ export class InteractionController {
     } else {
       this.show(`Your ${noun} was damaged`);
     }
+    this.updateLightLevel();
     this.render();
+  }
+
+  private inventoryObjectLookText(
+    object: LevelObject,
+    forceIdentification = false,
+    contextualDetails = true,
+  ): string {
+    if (contextualDetails && isSourceKeyItemId(object.itemId)) {
+      const detail = this.assets.strings.get(5, object.owner + 100).trimEnd();
+      const base = lookAtObjectText(this.assets.strings, object);
+      return detail ? `${base}\n${detail}` : base;
+    }
+    const bonesIdentity = contextualDetails
+      ? sourceBonesIdentityText(this.assets.strings, object)
+      : undefined;
+    if (bonesIdentity) return `${lookAtObjectText(this.assets.strings, object)}\n${bonesIdentity}`;
+    if (!contextualDetails) return lookAtObjectText(this.assets.strings, object);
+    captureSourceObjectMagic(object, this.assets.level.objectTable);
+    const suffix = sourceEnchantmentSuffix(object);
+    const cursed = isSourceObjectCursed(object);
+    if (!suffix && !cursed) return lookAtObjectText(this.assets.strings, object);
+
+    let identification = object.heading & 3;
+    if (forceIdentification) {
+      identification = 3;
+    } else if ((object.heading & 4) === 0) {
+      const result = skillRoll(this.playerSkills[8] ?? 0, 8);
+      const attempted = result === SkillRollResult.CriticalFailure ? 1 : result + 1;
+      identification = Math.max(identification, attempted);
+      object.heading = 4 | identification;
+    }
+    const base = lookAtObjectText(this.assets.strings, object);
+    if (identification !== 3) return base;
+    if (cursed) {
+      const prefix = this.assets.strings.get(1, 260);
+      return base.startsWith(prefix) ? `${prefix}cursed ${base.slice(prefix.length)}` : `cursed ${base}`;
+    }
+    return `${base}${suffix}`;
+  }
+
+  private showNameEnchantment(object: LevelObject): void {
+    const text = sourcePunctuatedLookText(this.inventoryObjectLookText(object, true));
+    const renderType = this.assets.objectProperties[object.itemId]?.renderType ?? 0;
+    if (sourceNameEnchantmentIdentifies(object.itemId, renderType)) object.heading = 7;
+    this.show(text);
   }
 
   private readObject(object: LevelObject): boolean {
     if (!this.inventory.allObjects().includes(object)) return false;
-    if (object.itemId >= 0x130 && object.itemId <= 0x137 && object.specialLink >= 0x200) {
+    const cutsceneNumber = sourceReadableCutsceneNumber(object);
+    if (cutsceneNumber !== undefined) {
+      const cutscene = this.callbacks.playSourceCutscene?.(cutsceneNumber);
+      if (cutscene) void cutscene.catch((error: unknown) => console.error("Readable cutscene failed", error));
+    } else if (object.itemId >= 0x130 && object.itemId <= 0x137 && object.specialLink >= 0x200) {
       this.show(this.assets.strings.get(3, object.specialLink - 0x200));
     } else {
       this.show(this.assets.strings.get(1, 151));
@@ -1404,7 +4756,54 @@ export class InteractionController {
     return true;
   }
 
+  private useReadableObject(object: LevelObject): boolean {
+    const carried = this.inventory.allObjects().includes(object);
+    if (object.specialLink === 0x301) {
+      this.mixRotwormStew();
+      return true;
+    }
+    captureSourceObjectMagic(object, this.assets.level.objectTable);
+    const spell = object.sourceSpell
+      ? decodeObjectSpell(object.sourceSpell.encodedLink, object.sourceSpell.flags)
+      : undefined;
+    if (!spell) {
+      if (carried) return this.readObject(object);
+      this.show(sourcePunctuatedLookText(lookAtObjectText(this.assets.strings, object)));
+      return true;
+    }
+    if (!carried || this.beginSourceMagicObjectCast()) {
+      this.callbacks.playSound?.(16);
+      this.castSourceUseSpell(spell);
+    }
+    if (carried) this.inventory.consume(object);
+    else this.world.deleteObject(object);
+    this.render();
+    return true;
+  }
+
+  private mixRotwormStew(): void {
+    const bowl = this.inventory.allObjects().find((object) => object.itemId === 0x8e);
+    if (!bowl) {
+      this.show(this.assets.strings.get(1, 150));
+      return;
+    }
+    const contents = [...this.inventory.containerItems(bowl)];
+    if (!sourceRotwormStewIngredients(contents)) {
+      this.show(this.assets.strings.get(1, 148));
+      return;
+    }
+    for (const ingredient of contents) this.inventory.consume(ingredient);
+    this.inventory.unregisterEmptyContainer(bowl);
+    bowl.itemId = 0x11b;
+    bowl.quantityFlag = true;
+    bowl.specialLink = 1;
+    this.show(this.assets.strings.get(1, 149));
+    this.render();
+  }
+
   private requestQuantity(maximum: number, action: (quantity: number) => void): void {
+    this.pendingQuantityDrop = undefined;
+    this.configurePromptInput("number", "Quantity");
     this.quantityAction = action;
     this.show("Move how many?");
     this.quantityInput.max = String(maximum);
@@ -1421,18 +4820,69 @@ export class InteractionController {
       ? THREE.MathUtils.clamp(requested, 1, maximum)
       : maximum;
     const action = this.quantityAction;
-    this.cancelQuantity();
+    this.cancelQuantity(true);
     action?.(quantity);
   }
 
-  private cancelQuantity(): void {
+  private cancelQuantity(preservePendingDrop = false): void {
     this.quantityAction = undefined;
+    if (!preservePendingDrop) this.pendingQuantityDrop = undefined;
     this.quantityInput.hidden = true;
     this.canvas.focus();
   }
 
+  private finishPendingQuantityDrop(result: InventoryResult): void {
+    const drop = this.pendingQuantityDrop;
+    this.pendingQuantityDrop = undefined;
+    if (result !== "picked-up" || !drop) return;
+    if (drop.kind === "conversation" && this.conversation) {
+      this.endConversationDrag(drop.x, drop.y);
+    } else if (drop.kind === "hud") {
+      this.handleHudPoint(drop.x, drop.y, 0);
+    } else if (drop.kind === "world") {
+      this.throwHeldInWorld(drop.screenPoint);
+    }
+  }
+
+  private requestConfirmation(prompt: string, action: (confirmed: boolean) => void): void {
+    this.configurePromptInput("text", "Yes or no");
+    this.confirmationAction = action;
+    this.show(prompt);
+    this.quantityInput.value = "Yes";
+    this.quantityInput.hidden = false;
+    this.quantityInput.focus();
+    this.quantityInput.select();
+  }
+
+  private submitConfirmation(): void {
+    const confirmed = this.quantityInput.value.trim().toUpperCase() === "YES";
+    const action = this.confirmationAction;
+    this.cancelConfirmation();
+    action?.(confirmed);
+  }
+
+  private cancelConfirmation(): void {
+    this.confirmationAction = undefined;
+    this.quantityInput.hidden = true;
+    this.configurePromptInput("number", "Quantity");
+    this.canvas.focus();
+  }
+
+  private configurePromptInput(type: "number" | "text", label: string): void {
+    this.quantityInput.type = type;
+    this.quantityInput.setAttribute("aria-label", label);
+    if (type === "number") {
+      this.quantityInput.min = "1";
+      this.quantityInput.inputMode = "numeric";
+    } else {
+      this.quantityInput.removeAttribute("min");
+      this.quantityInput.removeAttribute("max");
+      this.quantityInput.inputMode = "text";
+    }
+  }
+
   private show(text: string): void {
-    this.message.textContent = text.trimEnd();
+    postBitmapMessage(this.message, text);
   }
 
   private drawFrame(frame: GraphicFrame | null | undefined, x: number, y: number): void {
@@ -1609,8 +5059,7 @@ export class InteractionController {
       return;
     }
     this.mapNotePosition = { x: Math.max(1, Math.floor(x)), y: Math.max(1, Math.floor(y)) };
-    this.quantityInput.type = "text";
-    this.quantityInput.removeAttribute("min");
+    this.configurePromptInput("text", "Map note");
     this.quantityInput.value = "";
     this.quantityInput.style.left = `${x / 3.2}%`;
     this.quantityInput.style.top = `${y / 2}%`;
@@ -1631,8 +5080,7 @@ export class InteractionController {
   private cancelMapNote(): void {
     this.mapNotePosition = undefined;
     this.quantityInput.hidden = true;
-    this.quantityInput.type = "number";
-    this.quantityInput.min = "1";
+    this.configurePromptInput("number", "Quantity");
     this.quantityInput.style.left = "";
     this.quantityInput.style.top = "";
     this.quantityInput.style.bottom = "";
@@ -1658,13 +5106,21 @@ export class InteractionController {
     const row = this.commandMenuRow(y);
     if (row < 0 || row > 6) return;
     if (this.commandMenu === "options") {
-      if (row === 0) this.callbacks.saveGame?.();
-      if (row === 1) this.callbacks.restoreGame?.();
+      if (row === 0 || row === 1) {
+        this.openSaveRestoreMenu(row === 0 ? "save" : "restore");
+      }
       if (row === 2) this.commandMenu = "music";
       if (row === 3) this.commandMenu = "sound";
       if (row === 4) this.commandMenu = "details";
       if (row === 5) this.commandMenu = "actions";
       if (row === 6) this.commandMenu = "quit";
+    } else if (this.commandMenu === "save" || this.commandMenu === "restore") {
+      if (row >= 1 && row <= 4) {
+        if (this.commandMenu === "save") this.callbacks.saveGame?.(row);
+        else this.callbacks.restoreGame?.(row);
+        this.commandMenu = "actions";
+      }
+      if (row === 5) this.commandMenu = "options";
     } else if (this.commandMenu === "quit") {
       if (row === 2) this.callbacks.quitGame?.();
       if (row === 2 || row === 3) this.commandMenu = "actions";
@@ -1684,10 +5140,20 @@ export class InteractionController {
     this.render();
   }
 
+  private openSaveRestoreMenu(menu: "save" | "restore"): void {
+    this.commandMenu = menu;
+    const names = this.callbacks.saveNames?.() ?? [];
+    const roman = ["I", "II", "III", "IV"];
+    this.show(names.map((name, index) => `${roman[index]}- ${name ?? "<not used yet>"}`).join("\n"));
+    this.render();
+  }
+
   private drawCommandMenu(): boolean {
     if (this.commandMenu === "actions") return false;
     const bases: Record<Exclude<CommandMenu, "actions">, { frame: number; x: number; y: number }> = {
       options: { frame: 1, x: 4, y: 10 },
+      save: { frame: 2, x: 4, y: 10 },
+      restore: { frame: 2, x: 4, y: 10 },
       quit: { frame: 3, x: 4, y: 10 },
       music: { frame: 4, x: 3, y: 10 },
       sound: { frame: 4, x: 3, y: 10 },
@@ -1698,6 +5164,8 @@ export class InteractionController {
     const positions = [2, 17, 32, 47, 62, 77, 92];
     let frames: number[];
     if (this.commandMenu === "options") frames = [6, 8, 10, 12, 14, 16, 18];
+    else if (this.commandMenu === "save") frames = [6, 30, 32, 34, 36, 24, 0];
+    else if (this.commandMenu === "restore") frames = [46, 30, 32, 34, 36, 24, 0];
     else if (this.commandMenu === "quit") frames = [0, 0, 57, 59, 0, 0, 0];
     else if (this.commandMenu === "music") frames = [this.musicEnabled ? 47 : 48, 51, 20, 22, 26, 0, 0];
     else if (this.commandMenu === "sound") frames = [this.soundEnabled ? 49 : 50, 52, 20, 22, 26, 0, 0];
@@ -1802,8 +5270,30 @@ export class InteractionController {
         ? object.itemId - 0x20 + 45
         : object.itemId - 0x2f + 60;
       const position = EQUIPMENT_DRAW_POSITIONS[slot];
-      this.drawFrame(this.assets.armourFrames[frameIndex], position.x, position.y);
+      const armourFrames = this.playerGender === 1 ? this.assets.femaleArmourFrames : this.assets.armourFrames;
+      this.drawFrame(armourFrames[frameIndex], position.x, position.y);
     }
+  }
+
+  private drawInventoryPanelContents(): void {
+    this.drawFrame(this.assets.bodyFrames[this.playerGender * 5 + this.playerAppearance], 260, 11);
+    const slots = this.visibleSlots();
+    if (this.inventory.openContainer) {
+      this.drawFrame(this.assets.inventoryFrames[6], PANEL_LEFT + 1, PANEL_TOP + 74);
+      if (this.inventory.scrollOffset > 0) this.drawFrame(this.assets.buttonFrames[27], 296, 70);
+      if (this.inventory.scrollOffset + 8 < this.inventory.currentItemCount) {
+        this.drawFrame(this.assets.buttonFrames[28], 306, 70);
+      }
+    }
+    for (let index = 0; index < 8; index += 1) {
+      this.drawObject(
+        slots[index],
+        242 + (index & 3) * SLOT_STEP_X,
+        82 + (index >> 2) * SLOT_STEP_Y,
+      );
+    }
+    if (this.inventory.openContainer) this.drawObject(this.inventory.openContainer, 241, 64);
+    this.drawEquipment();
   }
 
   private drawFlask(vitality: boolean): void {
@@ -1868,6 +5358,10 @@ export class InteractionController {
     const background = new Uint8ClampedArray(this.assets.hudPixels);
     for (let offset = 3; offset < background.length; offset += 4) background[offset] = 255;
     this.context.putImageData(new ImageData(background, 320, 200), 0, 0);
+    const visiblePanelMode = this.drawPanel();
+    if (visiblePanelMode === "inventory") this.drawInventoryPanelContents();
+    this.drawFlask(true);
+    this.drawFlask(false);
 
     this.context.fillStyle = this.paletteColor(1);
     this.context.fillRect(43, 0, 190, 47);
@@ -1888,6 +5382,10 @@ export class InteractionController {
       if (npcObject && conversation.npcTradeSelected[index]) {
         this.context.strokeStyle = this.paletteColor(38);
         this.context.strokeRect(npcTradeCenters[index]![0] - 10.5, npcTradeCenters[index]![1] - 7.5, 21, 15);
+      }
+      if (playerObject && conversation.playerTradeSelected[index]) {
+        this.context.strokeStyle = this.paletteColor(38);
+        this.context.strokeRect(playerTradeCenters[index]![0] - 10.5, playerTradeCenters[index]![1] - 7.5, 21, 15);
       }
       const npcQuantity = npcObject ? inventoryObjectQuantity(npcObject) : 0;
       const playerQuantity = playerObject ? inventoryObjectQuantity(playerObject) : 0;
@@ -1966,11 +5464,23 @@ export class InteractionController {
       : "";
     this.canvas.dataset.inventoryWeight = String(this.inventory.inventoryWeightTenths);
     this.canvas.dataset.inventoryScroll = String(this.inventory.scrollOffset);
+    this.canvas.dataset.inventoryVisible = Array.from(
+      this.inventory.visiblePage(),
+      (object) => object?.listIndex ?? 0,
+    ).join(",");
+    this.canvas.dataset.inventoryEquipment = [
+      "leftHand", "rightHand", "leftShoulder", "rightShoulder", "leftFinger", "rightFinger",
+      "head", "chest", "hands", "legs", "feet",
+    ].map((slot) => this.inventory.equipmentObject(slot as EquipmentSlot)?.listIndex ?? 0).join(",");
     this.canvas.dataset.vitality = String(this.vitality);
+    this.canvas.dataset.mana = String(this.mana);
     this.canvas.dataset.poisoned = String(this.poisoned);
+    this.canvas.dataset.trainingPoints = String(this.playerTrainingPoints);
+    this.canvas.dataset.skills = this.playerSkills.join(",");
     this.canvas.dataset.lightBrightness = String(this.activeLightBrightness);
     this.canvas.dataset.attackCharging = String(this.attackCharging);
     this.canvas.dataset.attackCharge = String(Math.round(this.attackCharge));
+    this.canvas.dataset.attackStrike = String(this.attackStrike);
     this.canvas.dataset.compassHeading = String(this.compassHeading);
     this.canvas.dataset.panelMode = this.panelMode;
     this.canvas.dataset.panelTransition = this.panelTransition ? this.panelTransition.to : "";
@@ -1978,15 +5488,31 @@ export class InteractionController {
     this.canvas.dataset.knownRunes = this.knownRunes.map((known) => known ? "1" : "0").join("");
     this.canvas.dataset.activeRunes = this.activeRunes.join(",");
     this.canvas.dataset.activeSpellEffects = [...this.activeSpellEffects.keys()].join(",");
+    this.canvas.dataset.pendingSpell = this.pendingSpell?.effect ?? "";
     this.canvas.dataset.mapVisible = String(this.mapVisible);
     this.canvas.dataset.commandMenu = this.commandMenu;
     this.canvas.dataset.musicEnabled = String(this.musicEnabled);
     this.canvas.dataset.soundEnabled = String(this.soundEnabled);
     this.canvas.dataset.detailLevel = String(this.detailLevel);
+    this.canvas.dataset.garamonBuried = String(this.garamonBuried);
+    this.canvas.dataset.handedness = String(this.playerHandedness);
+    this.canvas.dataset.difficulty = String(this.playerDifficulty);
     this.canvas.dataset.conversation = this.conversation ? "true" : "false";
     this.canvas.dataset.conversationState = this.conversation?.state ?? "";
     this.canvas.dataset.conversationSlot = this.conversation ? String(this.conversation.slot) : "";
     this.canvas.dataset.conversationOptions = String(this.conversation?.options.length ?? 0);
+    this.canvas.dataset.conversationPlayerTrade = this.conversation
+      ? Array.from(this.conversation.playerTrade, (object) => object?.listIndex ?? 0).join(",")
+      : "";
+    this.canvas.dataset.conversationNpcTrade = this.conversation
+      ? Array.from(this.conversation.npcTrade, (object) => object?.listIndex ?? 0).join(",")
+      : "";
+    this.canvas.dataset.conversationPlayerSelected = this.conversation
+      ? this.conversation.playerTradeSelected.map((selected) => selected ? "1" : "0").join("")
+      : "";
+    this.canvas.dataset.conversationNpcSelected = this.conversation
+      ? this.conversation.npcTradeSelected.map((selected) => selected ? "1" : "0").join("")
+      : "";
     this.canvas.dataset.conversationUnsupported = this.conversation
       ? [...this.conversation.unsupportedImports].sort().join(",")
       : "";
@@ -1999,33 +5525,18 @@ export class InteractionController {
       this.drawAutomap();
       return;
     }
-    const weaponFrame = this.readyWeaponFrame();
+    const readyWeaponFrame = this.readyWeaponFrame();
+    const weaponFrame = readyWeaponFrame === undefined
+      ? undefined
+      : weaponFrameForHandedness(readyWeaponFrame, this.playerHandedness);
+    this.canvas.dataset.weaponFrame = weaponFrame === undefined ? "" : String(weaponFrame);
     if (weaponFrame !== undefined) this.drawFrame(this.assets.weaponFrames[weaponFrame], 52, 19);
     if (!this.drawCommandMenu()) {
       const selected = SELECTED_BUTTONS[this.mode];
       if (selected) this.drawFrame(this.assets.actionFrames[selected.frame], selected.x, selected.y);
     }
     const visiblePanelMode = this.drawPanel();
-    if (visiblePanelMode === "inventory") {
-      this.drawFrame(this.assets.bodyFrames[0], 260, 11);
-      const slots = this.visibleSlots();
-      if (this.inventory.openContainer) {
-        this.drawFrame(this.assets.inventoryFrames[6], PANEL_LEFT + 1, PANEL_TOP + 74);
-        if (this.inventory.scrollOffset > 0) this.drawFrame(this.assets.buttonFrames[27], 296, 70);
-        if (this.inventory.scrollOffset + 8 < this.inventory.currentItemCount) {
-          this.drawFrame(this.assets.buttonFrames[28], 306, 70);
-        }
-      }
-      for (let index = 0; index < 8; index += 1) {
-        this.drawObject(
-          slots[index],
-          242 + (index & 3) * SLOT_STEP_X,
-          82 + (index >> 2) * SLOT_STEP_Y,
-        );
-      }
-      if (this.inventory.openContainer) this.drawObject(this.inventory.openContainer, 241, 64);
-      this.drawEquipment();
-    }
+    if (visiblePanelMode === "inventory") this.drawInventoryPanelContents();
     this.finishPanelTransitionFrame();
     this.drawCompass();
     this.drawFrame(this.assets.powerFrames[this.powerGemFrame], POWER_X, POWER_Y);

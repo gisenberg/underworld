@@ -28,12 +28,12 @@ function signed(value: number): number {
 }
 
 export class ConversationVm {
-  private readonly stack = new Uint16Array(4096);
+  private readonly stack = new Int16Array(4096);
   private readonly functions = new Map<number, ConversationImport>();
   private readonly variables = new Map<number, ConversationImport>();
   private instructionPointer = 0;
   private stackPointer: number;
-  private basePointer = 0xffff;
+  private basePointer: number;
   private callLevel = 1;
   private resultRegister = 0;
   private finished = false;
@@ -46,14 +46,15 @@ export class ConversationVm {
     globals: readonly number[] = [],
   ) {
     this.stackPointer = record.memorySlotCount;
+    this.basePointer = record.memorySlotCount;
     for (let index = 0; index < record.memorySlotCount; index += 1) {
-      this.stack[index] = word(globals[index] ?? 0);
+      this.stack[index] = signed(globals[index] ?? 0);
     }
     for (const imported of record.imports) {
       if (imported.importType === IMPORT_FUNCTION) this.functions.set(imported.idOrAddress, imported);
       if (imported.importType === IMPORT_VARIABLE) {
         this.variables.set(imported.idOrAddress, imported);
-        this.stack[imported.idOrAddress] = word(this.host.getVariable?.(imported.name) ?? 0);
+        this.stack[imported.idOrAddress] = signed(this.host.getVariable?.(imported.name) ?? 0);
       }
     }
   }
@@ -80,7 +81,7 @@ export class ConversationVm {
   }
 
   setResult(value: number): void {
-    this.resultRegister = word(value);
+    this.resultRegister = signed(value);
   }
 
   suspend(): void {
@@ -106,18 +107,36 @@ export class ConversationVm {
     return dereference ? this.stackAt(pointer) : pointer;
   }
 
+  setImportedVariable(name: string, value: number): boolean {
+    const normalized = name.toLowerCase();
+    for (const [address, imported] of this.variables) {
+      if (imported.name.toLowerCase() !== normalized) continue;
+      this.stack[address] = signed(value);
+      this.host.setVariable?.(imported.name, signed(value));
+      return true;
+    }
+    this.host.setVariable?.(name, signed(value));
+    return false;
+  }
+
   readMemory(address: number): number {
     return this.stackAt(address);
   }
 
   writeMemory(address: number, value: number): void {
     this.ensureStackIndex(address);
-    this.stack[address] = word(value);
+    this.stack[address] = signed(value);
   }
 
   replacePlaceholders(text: string, localString: (index: number) => string): string {
-    return text.replace(/@([GSP])([SI])(-?\d+)(?:C\d+)?/g, (_match, source: string, type: string, raw: string) => {
-      const parameter = Number(raw);
+    return text.replace(/@([GSP])([SI])(-?\d+)(?:C(\d+))?/g, (
+      _match,
+      source: string,
+      type: string,
+      raw: string,
+      constantOffset: string | undefined,
+    ) => {
+      const parameter = Number(raw) + (constantOffset === undefined ? 0 : Number(constantOffset) - 1);
       let value = 0;
       if (source === "G") value = this.stackAt(word(parameter));
       if (source === "S") value = this.stackAt(word(this.basePointer + parameter));
@@ -136,7 +155,7 @@ export class ConversationVm {
 
   push(value: number): void {
     this.ensureStackIndex(this.stackPointer + 1);
-    this.stack[++this.stackPointer] = word(value);
+    this.stack[++this.stackPointer] = signed(value);
   }
 
   run(maximumSteps = 100_000): ConversationVmResult {
@@ -181,8 +200,11 @@ export class ConversationVm {
       case 0x04:
         first = this.pop();
         second = this.pop();
-        if (first === 0) throw new RangeError("Conversation divided by zero");
-        this.push(Math.trunc(second / first));
+        if (first === 0) {
+          this.push(second);
+          this.push(first);
+          this.push(0x7fff);
+        } else this.push(Math.trunc(second / first));
         break;
       case 0x05:
         first = this.pop();
@@ -191,14 +213,10 @@ export class ConversationVm {
         this.push(second % first);
         break;
       case 0x06:
-        first = this.pop();
-        second = this.pop();
-        this.push(first !== 0 || second !== 0 ? 1 : 0);
+        this.push(this.pop() | this.pop());
         break;
       case 0x07:
-        first = this.pop();
-        second = this.pop();
-        this.push(first !== 0 && second !== 0 ? 1 : 0);
+        this.push(this.pop() & this.pop());
         break;
       case 0x08:
         this.push(this.pop() === 0 ? 1 : 0);
@@ -243,13 +261,8 @@ export class ConversationVm {
         this.instructionPointer += 1;
         const imported = this.functions.get(word(id));
         if (!imported) throw new Error(`Unknown conversation import ${word(id)}`);
-        const intrinsic = this.callIntrinsic(imported.name);
-        if (intrinsic === undefined) {
-          const result = this.host.call?.(imported.name, this);
-          if (result !== undefined) this.resultRegister = word(result);
-        } else {
-          this.resultRegister = word(intrinsic);
-        }
+        const result = this.host.call?.(imported.name, this);
+        if (result !== undefined) this.resultRegister = signed(result);
         break;
       }
       case 0x15:
@@ -265,9 +278,7 @@ export class ConversationVm {
         break;
       case 0x17: {
         this.instructionPointer += 1;
-        let offset = signed(this.argument(0));
-        if (offset < 0) offset -= 1;
-        this.push(this.basePointer + offset);
+        this.push(this.basePointer + signed(this.argument(0)));
         break;
       }
       case 0x18:
@@ -302,8 +313,8 @@ export class ConversationVm {
         first = this.pop();
         second = this.pop();
         this.ensureStackIndex(second);
-        this.stack[second] = word(first);
-        if (this.variables.has(second)) this.host.setVariable?.(this.variables.get(second)!.name, word(first));
+        this.stack[second] = signed(first);
+        if (this.variables.has(second)) this.host.setVariable?.(this.variables.get(second)!.name, signed(first));
         break;
       case 0x21:
         first = this.pop();
@@ -353,15 +364,4 @@ export class ConversationVm {
     }
   }
 
-  private callIntrinsic(name: string): number | undefined {
-    const argumentCount = this.stackTop;
-    const argumentPosition = this.stackPointer - 1;
-    const dereference = (position: number): number => this.stackAt(this.stackAt(position));
-    if (name === "random") {
-      if (argumentCount !== 1) throw new Error("random() requires one argument");
-      const maximum = dereference(argumentPosition);
-      return maximum <= 0 ? 0 : 1 + Math.floor(Math.random() * maximum);
-    }
-    return undefined;
-  }
 }

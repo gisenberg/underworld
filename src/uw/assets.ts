@@ -16,7 +16,6 @@ import {
   parseWeaponGraphicArchive,
   type GraphicFrame,
   type Level,
-  type LevelObject,
   type TextureArchive,
 } from "./formats";
 import {
@@ -42,16 +41,20 @@ export interface GameAssets {
   floorTextures: THREE.DataTexture[];
   objectTextures: Array<THREE.DataTexture | null>;
   objectFrames: Array<GraphicFrame | null>;
+  animoTextures: Array<THREE.DataTexture | null>;
+  animoFrames: Array<GraphicFrame | null>;
   actionFrames: Array<GraphicFrame | null>;
   optionFrames: Array<GraphicFrame | null>;
   buttonFrames: Array<GraphicFrame | null>;
   inventoryFrames: Array<GraphicFrame | null>;
   armourFrames: Array<GraphicFrame | null>;
+  femaleArmourFrames: Array<GraphicFrame | null>;
   bodyFrames: Array<GraphicFrame | null>;
   flaskFrames: Array<GraphicFrame | null>;
   compassFrames: Array<GraphicFrame | null>;
   powerFrames: Array<GraphicFrame | null>;
   spellFrames: Array<GraphicFrame | null>;
+  cursorFrames: Array<GraphicFrame | null>;
   panelFrames: GraphicFrame[];
   chainFrames: Array<GraphicFrame | null>;
   conversationFrames: Array<GraphicFrame | null>;
@@ -65,6 +68,7 @@ export interface GameAssets {
   critterTextures: Map<number, CritterTextures>;
   builtInModels: BuiltInModel[];
   palette: Uint8Array;
+  palettes: Uint8Array[];
   hudPixels: Uint8ClampedArray;
   strings: GameStrings;
   objectProperties: CommonObjectProperty[];
@@ -94,7 +98,7 @@ export interface CritterTextures {
   animations: Array<number[] | undefined>;
 }
 
-async function loadBytes(path: string): Promise<Uint8Array> {
+export async function loadBytes(path: string): Promise<Uint8Array> {
   const assetUrl = `${import.meta.env.BASE_URL}${path.replace(/^\/+/, "")}`;
   const response = await fetch(assetUrl);
   if (!response.ok) {
@@ -217,18 +221,11 @@ function createCritterTextures(critter: DecodedCritter, palette: Uint8Array): Cr
 }
 
 async function loadLevelCritters(
-  level: Level,
   associationsBytes: Uint8Array,
   palette: Uint8Array,
 ): Promise<Map<number, CritterTextures>> {
   const associations = parseCritterAssociations(associationsBytes);
-  const createTemplates = level.objectTable
-    .filter((object): object is LevelObject => object !== undefined && object.itemId === 0x187)
-    .map((trap) => level.objectTable[trap.specialLink])
-    .filter((object): object is LevelObject => object !== undefined);
-  const critterIds = [...new Set([...level.objects, ...createTemplates]
-    .filter((object) => object.itemId >= 0x40 && object.itemId < 0x80 && (!object.hidden || createTemplates.includes(object)))
-    .map((object) => object.itemId - 0x40))];
+  const critterIds = Array.from({ length: 64 }, (_, critterId) => critterId);
   const pageCache = new Map<number, Promise<Uint8Array[]>>();
 
   const entries = await Promise.all(critterIds.map(async (critterId) => {
@@ -256,6 +253,7 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     floorArchive,
     levelArchive,
     objects,
+    animoGraphics,
     doors,
     decals,
     models,
@@ -270,6 +268,7 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     buttons,
     inventoryGraphics,
     armourGraphics,
+    femaleArmourGraphics,
     bodyGraphics,
     flaskGraphics,
     combinationBytes,
@@ -289,12 +288,14 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     playerHeadGraphics,
     terrainBytes,
     spellGraphics,
+    cursorGraphics,
     automapBackground,
     mapFontBytes,
     mapNoteFontBytes,
     lightBytes,
     shadesBytes,
     monochromeBytes,
+    transferBytes,
   ] = await Promise.all([
     loadBytes("/DATA/PALS.DAT"),
     loadBytes("/DATA/ALLPALS.DAT"),
@@ -302,6 +303,7 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     loadBytes("/DATA/F32.TR"),
     loadBytes("/DATA/LEV.ARK"),
     loadBytes("/DATA/OBJECTS.GR"),
+    loadBytes("/DATA/ANIMO.GR"),
     loadBytes("/DATA/DOORS.GR"),
     loadBytes("/DATA/TMFLAT.GR"),
     loadBytes("/DATA/TMOBJ.GR"),
@@ -316,6 +318,7 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     loadBytes("/DATA/BUTTONS.GR"),
     loadBytes("/DATA/INV.GR"),
     loadBytes("/DATA/ARMOR_M.GR"),
+    loadBytes("/DATA/ARMOR_F.GR"),
     loadBytes("/DATA/BODIES.GR"),
     loadBytes("/DATA/FLASKS.GR"),
     loadBytes("/DATA/CMB.DAT"),
@@ -335,12 +338,14 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     loadBytes("/DATA/HEADS.GR"),
     loadBytes("/DATA/TERRAIN.DAT"),
     loadBytes("/DATA/SPELLS.GR"),
+    loadBytes("/DATA/CURSORS.GR"),
     loadBytes("/DATA/BLNKMAP.BYT"),
     loadBytes("/DATA/FONTBIG.SYS"),
     loadBytes("/DATA/FONT4X5P.SYS"),
     loadBytes("/DATA/LIGHT.DAT"),
     loadBytes("/DATA/SHADES.DAT"),
     loadBytes("/DATA/MONO.DAT"),
+    loadBytes("/DATA/XFER.DAT"),
   ]);
 
   if (hud.byteLength !== 320 * 200) {
@@ -348,14 +353,17 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
   }
 
   const palette = parsePalette(palettes, 0);
+  const sourcePalettes = Array.from({ length: 8 }, (_, index) => parsePalette(palettes, index));
   const mapPalette = parsePalette(palettes, 1);
   const hudPixels = new Uint8ClampedArray(expandIndexedPixels(hud, palette));
   const level = parseLevel(levelArchive, levelIndex, parseTerrainTypes(terrainBytes));
   const objectFrames = parseGraphicArchive(objects, auxiliaryPalettes);
+  const animoFrames = parseGraphicArchive(animoGraphics, auxiliaryPalettes);
   const actionFrames = parseGraphicArchive(actionButtons, auxiliaryPalettes);
   const buttonFrames = parseGraphicArchive(buttons, auxiliaryPalettes);
   const inventoryFrames = parseGraphicArchive(inventoryGraphics, auxiliaryPalettes);
   const armourFrames = parseGraphicArchive(armourGraphics, auxiliaryPalettes);
+  const femaleArmourFrames = parseGraphicArchive(femaleArmourGraphics, auxiliaryPalettes);
   const bodyFrames = parseGraphicArchive(bodyGraphics, auxiliaryPalettes);
   const flaskFrames = parseGraphicArchive(flaskGraphics, auxiliaryPalettes);
   const compassFrames = parseGraphicArchive(compassGraphics, auxiliaryPalettes);
@@ -389,16 +397,20 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     floorTextures: createTextures(parseTextureArchive(floorArchive), palette, textureAnimation, floorAnimations),
     objectTextures: createFrameTextures(objectFrames, palette),
     objectFrames,
+    animoTextures: createFrameTextures(animoFrames, palette),
+    animoFrames,
     actionFrames,
     optionFrames: parseGraphicArchive(optionButtons, auxiliaryPalettes),
     buttonFrames,
     inventoryFrames,
     armourFrames,
+    femaleArmourFrames,
     bodyFrames,
     flaskFrames,
     compassFrames,
     powerFrames,
     spellFrames: parseGraphicArchive(spellGraphics, auxiliaryPalettes),
+    cursorFrames: parseGraphicArchive(cursorGraphics, auxiliaryPalettes),
     panelFrames,
     chainFrames,
     conversationFrames: parseGraphicArchive(conversationGraphics, auxiliaryPalettes),
@@ -409,9 +421,10 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     doorTextures: createGraphicTextures(doors, auxiliaryPalettes, palette),
     decalTextures: createGraphicTextures(decals, auxiliaryPalettes, palette),
     modelTextures: createGraphicTextures(models, auxiliaryPalettes, palette),
-    critterTextures: await loadLevelCritters(level, critterAssociations, palette),
+    critterTextures: await loadLevelCritters(critterAssociations, palette),
     builtInModels: parseBuiltInModels(executable),
     palette,
+    palettes: sourcePalettes,
     hudPixels,
     strings: parseGameStrings(stringBytes),
     objectProperties: parseCommonObjectProperties(commonObjectBytes),
@@ -425,6 +438,6 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     mapPalette,
     mapFont: parseBitmapFont(mapFontBytes),
     mapNoteFont: parseBitmapFont(mapNoteFontBytes),
-    lighting: parsePaletteLighting(lightBytes, shadesBytes, monochromeBytes),
+    lighting: parsePaletteLighting(lightBytes, shadesBytes, monochromeBytes, transferBytes),
   };
 }

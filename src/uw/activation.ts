@@ -1,5 +1,15 @@
-import { HEIGHT_SCALE, TileType, tileAt, type Level, type LevelObject } from "./formats";
+import {
+  HEIGHT_SCALE,
+  TileType,
+  isLevelObjectAllocated,
+  releaseLevelObject,
+  tileAt,
+  type Level,
+  type LevelObject,
+} from "./formats";
+import { SkillRollResult, skillRoll } from "./combat";
 import { objectNoun, type GameStrings } from "./game-data";
+import { sourceRandomModulo } from "./rng";
 
 const DOOR_FIRST = 0x140;
 const DOOR_LAST = 0x14f;
@@ -39,14 +49,18 @@ export interface ActivationWorld {
   doorAtTile(tileX: number, tileY: number): LevelObject | undefined;
   refreshObject(object: LevelObject): void;
   removeFromWorld(object: LevelObject): boolean;
+  deleteObject?(object: LevelObject): boolean;
   createObject?(template: LevelObject, tileX: number, tileY: number): LevelObject | undefined;
+  crushObject?(object: LevelObject): boolean;
+  objectHeight?(itemId: number): number;
+  objectRadius?(itemId: number): number;
 }
 
 export interface TeleportDestination {
   levelIndex: number;
   tileX: number;
   tileY: number;
-  heading: number;
+  heading?: number;
   dropFromAbove: boolean;
 }
 
@@ -57,9 +71,19 @@ export interface ActivationCallbacks {
   terrainChanged?(): void;
   damagePlayer?(amount: number, poison: boolean): void;
   launchProjectile?(event: ProjectileTrapEvent): void;
-  castSpell?(spellId: number, trap: LevelObject): void;
+  castSpell?(major: number, minor: number, trap: LevelObject): void;
   doTrap?(action: number, owner: number, trap: LevelObject): void;
+  remoteView?(trap: LevelObject): void;
+  trespass?(owner: number): readonly LevelObject[];
+  endGame?(): void;
+  talkToIdentity?(whoAmI: number): void;
+  talkToObject?(listIndex: number, whoAmI: number): void;
+  quake?(shake: boolean, bounceIntensity?: number): void;
+  playSound?(soundId: number, source?: LevelObject): void;
   random?(): number;
+  searchSkill?(): number;
+  playerPosition?(): { worldX: number; mapY: number; height?: number };
+  raisePlayerTo?(floorHeight: number): void;
   objectCreated?(object: LevelObject): void;
 }
 
@@ -80,11 +104,12 @@ export interface ActivationState {
 }
 
 export function createActivationState(): ActivationState {
-  return { variables: new Uint8Array(64), bitVariables: new Set<number>() };
+  return { variables: new Uint8Array(256), bitVariables: new Set<number>() };
 }
 
 interface ActivationContext {
   source?: LevelObject;
+  origin?: LevelObject;
   triggerX: number;
   triggerY: number;
   state: number;
@@ -117,10 +142,8 @@ export function isKey(object: LevelObject): boolean {
 }
 
 export class ActivationSystem {
-  private readonly inactive = new Set<number>();
   private readonly activeMoveTriggers = new Set<number>();
   private readonly dynamicObjects = new Map<number, LevelObject>();
-  private nextDynamicIndex = -1;
 
   constructor(
     private readonly level: Level,
@@ -130,21 +153,132 @@ export class ActivationSystem {
     private readonly state: ActivationState = createActivationState(),
   ) {}
 
+  gameVariable(index: number): number {
+    return this.state.variables[index] ?? 0;
+  }
+
+  setGameVariable(index: number, value: number): void {
+    if (index >= 0 && index < this.state.variables.length) this.state.variables[index] = value & 0xff;
+  }
+
+  questVariable(index: number): number {
+    return this.state.bitVariables.has(index) ? 1 : 0;
+  }
+
+  setQuestVariable(index: number, value: number): void {
+    if (value !== 0) this.state.bitVariables.add(index);
+    else this.state.bitVariables.delete(index);
+  }
+
+  resetBullfrogPuzzle(): boolean {
+    if (this.level.index !== 3) return false;
+    this.state.variables[26] = 0x3f;
+    for (let tileY = 0x30; tileY <= 0x37; tileY += 1) {
+      for (let tileX = 0x30; tileX <= 0x37; tileX += 1) {
+        this.setTileFloorHeight(tileX, tileY, 4 << 3);
+      }
+    }
+    this.callbacks.terrainChanged?.();
+    return true;
+  }
+
+  runNearbyCreateObjectTraps(worldX: number, mapY: number): number {
+    let created = 0;
+    for (const trap of [...this.level.objects]) {
+      if (trap.itemId !== CREATE_OBJECT_TRAP || trap.flags !== 0 || trap.tileX < 0 || trap.tileY < 0) continue;
+      if (Math.abs(trap.tileX - worldX) > 8 || Math.abs(trap.tileY - mapY) > 8) continue;
+      const template = this.objectAt(trap.specialLink);
+      if (!template?.mobile) continue;
+      template.mobile.spawnedCritter = true;
+      if (this.activateCreateObjectTrap(trap, {
+        source: trap,
+        origin: trap,
+        triggerX: trap.tileX,
+        triggerY: trap.tileY,
+        state: trap.flags,
+      })) created += 1;
+    }
+    return created;
+  }
+
+  deactivateMoveTriggersAt(tileX: number, tileY: number): number {
+    let count = 0;
+    for (const object of this.level.objects) {
+      if (object.itemId !== TRIGGER_FIRST || object.tileX !== tileX || object.tileY !== tileY) continue;
+      object.flags &= ~4;
+      this.activeMoveTriggers.delete(object.listIndex);
+      count += 1;
+    }
+    return count;
+  }
+
+  unlockWithSpell(object: LevelObject): boolean {
+    const lock = this.lockForObject(object);
+    if (!lock || (lock.flags & 1) === 0) return false;
+    lock.flags &= ~1;
+    this.notify("unlock", object);
+    return true;
+  }
+
+  lockFor(object: LevelObject): LevelObject | undefined {
+    return this.lockForObject(object);
+  }
+
+  disarmTrapWithSpell(object: LevelObject): LevelObject | undefined {
+    let index = object.specialLink;
+    const chain = new Set<number>();
+    while (index !== 0 && !chain.has(index)) {
+      chain.add(index);
+      const candidate = this.objectAt(index);
+      if (!candidate) break;
+      if (isTrigger(candidate) && candidate.specialLink !== 0) {
+        const trap = this.objectAt(candidate.specialLink);
+        if (trap && trap.itemId >= DAMAGE_TRAP && trap.itemId <= ARROW_TRAP) {
+          candidate.specialLink = 0;
+          return trap;
+        }
+      } else if (candidate.itemId >= DAMAGE_TRAP && candidate.itemId <= ARROW_TRAP) {
+        return candidate;
+      }
+      index = candidate.next;
+    }
+    return undefined;
+  }
+
   useObject(
     object: LevelObject,
     heldObject: LevelObject | undefined,
     inventory: readonly LevelObject[],
+    notifyUse = true,
   ): boolean {
-    if (isDoor(object)) return this.useDoor(object, heldObject, inventory);
+    if (isDoor(object)) {
+      const result = this.useDoor(object, heldObject, inventory);
+      if (notifyUse) this.notify("use", object);
+      return result;
+    }
     if (isSwitch(object)) {
-      this.useSwitch(object);
+      const switchOn = this.useSwitch(object);
+      if (notifyUse) this.notify("use", object, switchOn);
       return true;
     }
-    return this.notify("use", object);
+    return notifyUse && this.notify("use", object);
   }
 
-  notify(event: ObjectEvent, object: LevelObject): boolean {
-    const linked = this.objectAt(object.specialLink);
+  handlesUseDirectly(object: LevelObject): boolean {
+    return isDoor(object) || isSwitch(object);
+  }
+
+  notify(
+    event: ObjectEvent,
+    object: LevelObject,
+    switchOn?: boolean,
+    searchSkillOverride?: number,
+  ): boolean {
+    if (
+      object.quantityFlag &&
+      (object.itemId < 0x180 || object.itemId > 0x190) &&
+      (object.itemId < 0x1a0 || object.itemId > 0x1a6)
+    ) return false;
     const expected = event === "pickup"
       ? PICKUP_TRIGGER
       : event === "look"
@@ -154,19 +288,86 @@ export class ActivationSystem {
           : event === "open"
             ? 0x1a5
             : 0x1a6;
-    if (!linked || linked.itemId !== expected) return false;
-    this.activate(linked, {
-      source: object,
-      triggerX: linked.quality,
-      triggerY: linked.owner,
-      state: linked.flags,
-    }, new Set());
-    return true;
+    let index = object.specialLink;
+    let activated = false;
+    const chain = new Set<number>();
+    while (index !== 0 && !chain.has(index)) {
+      chain.add(index);
+      const linked = this.objectAt(index);
+      if (!linked) break;
+      const next = linked.next;
+      if (linked.itemId === expected) {
+        const searchDifficulty = linked.z & 0x7f;
+        if (
+          event === "look" && searchDifficulty > 0 &&
+          skillRoll(
+            searchSkillOverride ?? this.callbacks.searchSkill?.() ?? 0,
+            searchDifficulty,
+            this.callbacks.random,
+          ) <= SkillRollResult.Failure
+        ) {
+          index = next;
+          continue;
+        }
+        this.activate(linked, {
+          source: object,
+          origin: object,
+          triggerX: linked.quality,
+          triggerY: linked.owner,
+          state: linked.flags,
+          switchOn,
+        }, new Set());
+        activated = true;
+      } else if (event === "use" && isTrap(linked) && linked.flags === 0 && linked.itemId !== DOOR_TRAP) {
+        this.activate(linked, {
+          source: object,
+          origin: object,
+          triggerX: object.tileX,
+          triggerY: object.tileY,
+          state: linked.flags,
+        }, new Set());
+        this.removeTrapChain(linked);
+        activated = true;
+        break;
+      }
+      index = next;
+    }
+    return activated;
+  }
+
+  revealLookTrigger(object: LevelObject, searchSkill = 45): boolean {
+    if (object.quantityFlag || object.specialLink === 0 || (object.itemId >> 6) === 6) return false;
+    let index = object.specialLink;
+    const chain = new Set<number>();
+    while (index !== 0 && !chain.has(index)) {
+      chain.add(index);
+      const linked = this.objectAt(index);
+      if (!linked) return false;
+      if (linked.itemId === LOOK_TRIGGER) {
+        const searchDifficulty = linked.z & 0x7f;
+        if (
+          searchDifficulty === 0 ||
+          skillRoll(searchSkill, searchDifficulty, this.callbacks.random) > SkillRollResult.Failure
+        ) {
+          this.activate(linked, {
+            source: object,
+            origin: object,
+            triggerX: linked.quality,
+            triggerY: linked.owner,
+            state: linked.flags,
+          }, new Set());
+        }
+        return true;
+      }
+      index = linked.next;
+    }
+    return false;
   }
 
   activateMoveTrigger(trigger: LevelObject): void {
     if (trigger.itemId !== TRIGGER_FIRST) return;
     this.activate(trigger, {
+      origin: trigger,
       triggerX: trigger.quality,
       triggerY: trigger.owner,
       state: trigger.flags,
@@ -175,7 +376,7 @@ export class ActivationSystem {
 
   updatePlayerPosition(worldX: number, mapY: number, baseHeight: number): void {
     for (const trigger of this.level.objects) {
-      if (trigger.itemId !== TRIGGER_FIRST || this.inactive.has(trigger.listIndex)) continue;
+      if (trigger.itemId !== TRIGGER_FIRST || (trigger.flags & 4) === 0) continue;
       const triggerX = trigger.tileX + (trigger.x + 0.5) / 8;
       const triggerY = trigger.tileY + (trigger.y + 0.5) / 8;
       const triggerHeight = trigger.z * HEIGHT_SCALE;
@@ -192,7 +393,8 @@ export class ActivationSystem {
   }
 
   isInactive(object: LevelObject): boolean {
-    return this.inactive.has(object.listIndex);
+    if (object.listIndex <= 0 || this.level.objectTable[object.listIndex] !== object) return true;
+    return isTrigger(object) && (object.flags & 4) === 0;
   }
 
   private useDoor(
@@ -200,9 +402,14 @@ export class ActivationSystem {
     heldObject: LevelObject | undefined,
     inventory: readonly LevelObject[],
   ): boolean {
-    const lock = this.lockForDoor(door);
+    if ((door.owner & 1) !== 0) {
+      this.callbacks.showMessage(this.strings.get(1, 0x83));
+      return true;
+    }
+    const lock = this.lockForObject(door);
     const locked = lock ? (lock.flags & 1) !== 0 : false;
     if (heldObject && isKey(heldObject)) {
+      this.callbacks.playSound?.(19, door);
       if (!lock) {
         this.callbacks.showMessage(this.strings.get(1, 3));
       } else if ((lock.specialLink & 0x3f) !== heldObject.owner) {
@@ -220,6 +427,7 @@ export class ActivationSystem {
       const automaticKey = inventory.find((item) => isKey(item) && item.owner === keyId);
       if (automaticKey) {
         lock.flags &= ~1;
+        this.callbacks.playSound?.(19, door);
         this.callbacks.showMessage(this.strings.get(1, 5));
         this.notify("unlock", door);
       } else {
@@ -230,61 +438,28 @@ export class ActivationSystem {
 
     const opening = !(this.world.isDoorOpen(door) ?? false);
     this.world.setDoorOpen(door, opening);
+    this.callbacks.playSound?.((door.itemId & 7) === 6 ? 20 : 11, door);
     if (opening) this.notify("open", door);
-    this.activateDoorLink(door, lock);
     return true;
   }
 
-  private lockForDoor(door: LevelObject): LevelObject | undefined {
-    const linked = this.objectAt(door.specialLink);
-    return linked?.itemId === LOCK ? linked : undefined;
-  }
-
-  private activateDoorLink(door: LevelObject, lock: LevelObject | undefined): void {
-    if (!lock) {
-      const linked = this.objectAt(door.specialLink);
-      if (linked && (isTrigger(linked) || isTrap(linked))) {
-        this.activate(linked, {
-          source: door,
-          triggerX: linked.quality,
-          triggerY: linked.owner,
-          state: linked.flags,
-        }, new Set());
-      }
-      return;
-    }
-
-    let index = lock.next;
+  private lockForObject(object: LevelObject): LevelObject | undefined {
+    let index = object.specialLink;
     const chain = new Set<number>();
     while (index !== 0 && !chain.has(index)) {
       chain.add(index);
       const linked = this.objectAt(index);
-      if (!linked) break;
-      if (isTrigger(linked) || isTrap(linked)) {
-        this.activate(linked, {
-          source: door,
-          triggerX: linked.quality,
-          triggerY: linked.owner,
-          state: linked.flags,
-        }, new Set());
-      }
+      if (!linked) return undefined;
+      if (linked.itemId === LOCK) return linked;
       index = linked.next;
     }
+    return undefined;
   }
 
-  private useSwitch(object: LevelObject): void {
+  private useSwitch(object: LevelObject): boolean {
+    if (!object.hidden) this.callbacks.playSound?.(19, object);
     const rotary = object.itemId === ROTARY_SWITCH_FIRST || object.itemId === ROTARY_SWITCH_LAST;
     const switchOn = !rotary && object.itemId >= 0x178;
-    const linked = this.objectAt(object.specialLink);
-    if (linked) {
-      this.activate(linked, {
-        source: object,
-        triggerX: linked.quality,
-        triggerY: linked.owner,
-        state: linked.flags,
-        switchOn,
-      }, new Set());
-    }
 
     if (rotary) {
       object.flags = (object.flags + 1) & 7;
@@ -295,10 +470,11 @@ export class ActivationSystem {
       object.itemId += switchOn ? -8 : 8;
     }
     this.world.refreshObject(object);
+    return switchOn;
   }
 
   private activate(object: LevelObject, context: ActivationContext, visited: Set<number>): void {
-    if (this.inactive.has(object.listIndex) || visited.has(object.listIndex)) return;
+    if (visited.has(object.listIndex)) return;
     visited.add(object.listIndex);
     if (isTrigger(object)) this.activateTrigger(object, context, visited);
     else if (isTrap(object)) this.activateTrap(object, context, visited);
@@ -307,32 +483,32 @@ export class ActivationSystem {
   }
 
   private activateTrigger(trigger: LevelObject, context: ActivationContext, visited: Set<number>): void {
+    if ((trigger.flags & 4) === 0) return;
     let targetIndex = trigger.specialLink;
     if (trigger.itemId === USE_TRIGGER && context.switchOn === false && trigger.next !== 0) {
       targetIndex = trigger.next;
     }
-    if ((trigger.flags & 4) !== 0) {
-      const target = this.objectAt(targetIndex);
-      if (target) {
-        this.activate(target, {
-          source: trigger,
-          triggerX: trigger.quality,
-          triggerY: trigger.owner,
-          state: trigger.flags,
-          switchOn: context.switchOn,
-        }, visited);
-      }
+    const target = this.objectAt(targetIndex);
+    if (target) {
+      this.activate(target, {
+        source: trigger,
+        origin: context.origin ?? context.source ?? trigger,
+        triggerX: trigger.quality,
+        triggerY: trigger.owner,
+        state: trigger.flags,
+        switchOn: context.switchOn,
+      }, visited);
+      if ((trigger.flags & 2) === 0 && isTrap(target)) this.removeTrapChain(target);
     }
-    if ((trigger.flags & 2) === 0) this.deactivate(trigger, context.source);
   }
 
   private activateTrap(trap: LevelObject, context: ActivationContext, visited: Set<number>): void {
     let followLink = true;
+    let nextIndex = trap.specialLink;
     switch (trap.itemId) {
       case DAMAGE_TRAP: {
-        const roll = Math.floor((this.callbacks.random?.() ?? Math.random()) * 11);
         if (trap.owner !== 0) this.callbacks.damagePlayer?.(trap.quality, true);
-        else if (roll >= 7) this.callbacks.damagePlayer?.(trap.quality, false);
+        else this.callbacks.damagePlayer?.(trap.quality, false);
         break;
       }
       case TELEPORT_TRAP:
@@ -340,8 +516,8 @@ export class ActivationSystem {
           levelIndex: trap.z === 0 ? this.level.index : trap.z - 1,
           tileX: trap.quality,
           tileY: trap.owner,
-          heading: trap.heading,
-          dropFromAbove: (trap.x & 1) !== 0,
+          heading: undefined,
+          dropFromAbove: false,
         });
         break;
       case ARROW_TRAP:
@@ -352,24 +528,38 @@ export class ActivationSystem {
           offsetX: trap.x,
           offsetY: trap.y,
           height: trap.z,
-          heading: trap.heading,
-          force: trap.owner,
+          heading: trap.heading + 1 / 16,
+          force: 0,
         });
         break;
       case DO_TRAP:
         this.callbacks.doTrap?.(trap.quality, trap.owner, trap);
-        if (trap.quality === 0x18 && this.level.index !== 4) {
-          this.callbacks.showMessage("There is a pained whining sound.");
+        if (trap.quality === 2) this.callbacks.remoteView?.(trap);
+        if (trap.quality === 0x3f) this.callbacks.endGame?.();
+        if (trap.quality === 3) this.activatePlatformTrap(trap, context);
+        if (trap.quality === 5) {
+          const angered = this.callbacks.trespass?.(trap.owner) ?? [];
+          for (const critter of angered) {
+            this.callbacks.showMessage(`${objectNoun(this.strings, critter.itemId)}${this.strings.get(1, 225)}`);
+          }
+          followLink = false;
+        }
+        if (trap.quality === 0x18) this.activateBullfrogTrap(trap, context);
+        if (trap.quality === 0x28) this.activateEmeraldPuzzle(trap, context);
+        if (trap.quality === 0x2a) this.callbacks.talkToIdentity?.(25);
+        if (trap.quality === 0x32) this.callbacks.talkToObject?.(251, 216);
+        if (trap.quality >= 0x3c && trap.quality <= 0x3e) {
+          const quakeType = trap.quality - 0x3b;
+          this.callbacks.quake?.((quakeType & 1) !== 0, (quakeType & 2) !== 0 ? trap.owner : undefined);
         }
         break;
       case PIT_TRAP:
-        this.activatePitTrap(trap, context);
         break;
       case CHANGE_TERRAIN_TRAP:
         this.activateTerrainTrap(trap, context);
         break;
       case SPELL_TRAP:
-        this.callbacks.castSpell?.(((trap.quality & 0x0f) << 4) | (trap.owner & 0x0f), trap);
+        this.callbacks.castSpell?.(trap.quality, trap.owner, trap);
         break;
       case CREATE_OBJECT_TRAP:
         this.activateCreateObjectTrap(trap, context);
@@ -384,24 +574,25 @@ export class ActivationSystem {
         break;
       case DELETE_OBJECT_TRAP: {
         const target = this.objectAt(trap.specialLink);
-        if (target) {
-          this.world.removeFromWorld(target);
-          this.inactive.add(target.listIndex);
-        }
+        if (target) this.deleteObjectRecord(target);
         followLink = false;
         break;
       }
       case INVENTORY_TRAP: {
-        const itemId = (trap.quality << 5) | trap.owner;
-        const found = trap.z !== 0 && (this.callbacks.inventory?.() ?? []).some((item) => item.itemId === itemId);
-        followLink = found;
+        const itemId = ((trap.quality & 0x3f) << 5) | (trap.owner & 0x3f);
+        const found = (this.callbacks.inventory?.() ?? []).find((item) => item.itemId === itemId);
+        const quantity = found?.quantityFlag && !found.enchanted ? Math.max(1, found.specialLink) : 1;
+        followLink = found !== undefined && (trap.z === 0 || quantity >= trap.z);
         break;
       }
       case SET_VARIABLE_TRAP:
         this.activateSetVariableTrap(trap);
         break;
       case CHECK_VARIABLE_TRAP:
-        followLink = this.checkVariableTrap(trap);
+        if (!this.checkVariableTrap(trap)) {
+          nextIndex = this.objectAt(trap.specialLink)?.next ?? 0;
+          followLink = nextIndex !== 0;
+        }
         break;
       case TEXT_STRING_TRAP:
         this.callbacks.showMessage(this.strings.get(9, this.level.index * 64 + trap.owner));
@@ -411,33 +602,17 @@ export class ActivationSystem {
     }
 
     if (followLink) {
-      const next = this.objectAt(trap.specialLink);
+      const next = this.objectAt(nextIndex);
       if (next) this.activate(next, context, visited);
     }
 
-    const alwaysRepeats = trap.itemId === TELEPORT_TRAP || trap.itemId === ARROW_TRAP ||
-      trap.itemId === DOOR_TRAP || trap.itemId === CHECK_VARIABLE_TRAP;
-    const textRepeats = trap.itemId === TEXT_STRING_TRAP && (trap.flags & 4) === 0;
-    if (!alwaysRepeats && !textRepeats && (trap.flags & 1) === 0) this.deactivate(trap, context.source);
   }
 
   private activateDoorTrap(trap: LevelObject, context: ActivationContext): void {
     const door = this.world.doorAtTile(context.triggerX, context.triggerY);
     if (!door) return;
-    const lock = this.lockForDoor(door);
-    if (trap.quality === 0) {
-      if (trap.specialLink !== 0) {
-        const template = this.objectAt(trap.specialLink);
-        if (template?.itemId === LOCK) {
-          const dynamicLock = this.cloneDynamicObject(template);
-          dynamicLock.next = door.specialLink;
-          door.specialLink = dynamicLock.listIndex;
-        }
-      } else if (lock) {
-        door.specialLink = lock.next;
-        this.inactive.add(lock.listIndex);
-      }
-    } else if (trap.quality === 1) {
+    const lock = this.lockForObject(door);
+    if (trap.quality === 1) {
       if (lock) lock.flags &= ~1;
       this.world.setDoorOpen(door, true);
     } else if (trap.quality === 2) {
@@ -448,31 +623,128 @@ export class ActivationSystem {
     }
   }
 
-  private activatePitTrap(trap: LevelObject, context: ActivationContext): void {
-    const tile = tileAt(this.level, context.triggerX, context.triggerY);
-    if (!tile) return;
-    if (tile.floorHeight === 0) {
-      tile.floorHeight = (trap.z >> 2) << 3;
-      tile.floorTexture = this.level.floorTextureMap[trap.owner & 0x0f] ?? tile.floorTexture;
-    } else {
-      tile.floorHeight = 0;
-      tile.floorTexture = this.level.floorTextureMap[trap.quality & 0x0f] ?? tile.floorTexture;
+  private activatePlatformTrap(trap: LevelObject, context: ActivationContext): void {
+    const origin = context.origin ?? context.source;
+    if (!origin) return;
+    const height = trap.z + (origin.flags << 3);
+    if (trap.specialLink !== 0) {
+      const linked = this.objectAt(trap.specialLink);
+      if (linked) {
+        linked.z = height;
+        this.world.refreshObject(linked);
+      }
+      return;
     }
+    if (height >= 0x68) return;
+    if (this.setTileFloorHeight(context.triggerX, context.triggerY, height & ~7)) {
+      this.callbacks.terrainChanged?.();
+    }
+  }
+
+  private activateBullfrogTrap(trap: LevelObject, context: ActivationContext): void {
+    if (this.level.index !== 3) {
+      this.callbacks.showMessage(this.strings.get(1, 191));
+      return;
+    }
+    const mode = trap.owner;
+    if (mode === 2 || mode === 3) {
+      const variable = mode === 2 ? 25 : 24;
+      this.state.variables[variable] = ((this.state.variables[variable] ?? 0) + 1) & 7;
+      return;
+    }
+    if (mode === 4) {
+      this.resetBullfrogPuzzle();
+      this.callbacks.showMessage(this.strings.get(1, 193));
+      return;
+    }
+    if (mode !== 0 && mode !== 1) return;
+    if ((this.state.variables[26] ?? 0) <= 1) {
+      this.state.variables[26] = 1;
+      this.callbacks.showMessage(this.strings.get(1, 192));
+      return;
+    }
+    this.state.variables[26]!--;
+    const centerX = (this.state.variables[24] ?? 0) + 0x30;
+    const centerY = (this.state.variables[25] ?? 0) + 0x30;
+    const minX = centerX - ((this.state.variables[24] ?? 0) === 0 ? 0 : 1);
+    const minY = centerY - ((this.state.variables[25] ?? 0) === 0 ? 0 : 1);
+    const maxX = minX + (((this.state.variables[24] ?? 0) === 0 || (this.state.variables[24] ?? 0) === 7) ? 1 : 2);
+    const maxY = minY + (((this.state.variables[25] ?? 0) === 0 || (this.state.variables[25] ?? 0) === 7) ? 1 : 2);
+    const adjustment = mode === 0 ? 8 : -8;
+    for (let tileY = minY; tileY <= maxY; tileY += 1) {
+      for (let tileX = minX; tileX <= maxX; tileX += 1) {
+        const tile = tileAt(this.level, tileX, tileY);
+        if (tile) this.setTileFloorHeight(
+          tileX,
+          tileY,
+          Math.max(0, Math.min(0x70, tile.floorHeight + adjustment)),
+        );
+      }
+    }
+    const center = tileAt(this.level, centerX, centerY);
+    if (center) this.setTileFloorHeight(
+      centerX,
+      centerY,
+      Math.max(0, Math.min(0x70, center.floorHeight + adjustment)),
+    );
     this.callbacks.terrainChanged?.();
+    void context;
+  }
+
+  private activateEmeraldPuzzle(_trap: LevelObject, context: ActivationContext): void {
+    const emeralds: LevelObject[] = [];
+    for (const offsetX of [-4, 4]) {
+      for (const offsetY of [-4, 4]) {
+        const emerald = this.level.objects.find((object) => (
+          object.itemId === 0xa7 && object.tileX === context.triggerX + offsetX &&
+          object.tileY === context.triggerY + offsetY
+        ));
+        if (emerald) emeralds.push(emerald);
+      }
+    }
+    if (emeralds.length !== 4) return;
+    for (const emerald of emeralds) this.deleteObjectRecord(emerald);
+    const rune: LevelObject = {
+      listIndex: 0,
+      itemId: 0xfd,
+      flags: 0,
+      enchanted: false,
+      doorDirection: false,
+      tileX: context.triggerX,
+      tileY: context.triggerY + 1,
+      x: 6,
+      y: 6,
+      z: 0x40,
+      heading: 0,
+      next: 0,
+      owner: 0,
+      specialLink: 0,
+      quality: 0x3f,
+      hidden: false,
+      quantityFlag: true,
+    };
+    const created = this.world.createObject?.(rune, rune.tileX, rune.tileY);
+    if (!created) return;
+    created.x = rune.x;
+    created.y = rune.y;
+    created.z = rune.z;
+    this.world.refreshObject(created);
+    this.dynamicObjects.set(created.listIndex, created);
+    this.callbacks.objectCreated?.(created);
   }
 
   private activateTerrainTrap(trap: LevelObject, context: ActivationContext): void {
     const textureIndex = (trap.quality >> 1) & 0x0f;
     const encodedType = ((trap.heading & 7) << 1) | (trap.quality & 1);
-    const type = encodedType <= TileType.SlopeW ? encodedType as TileType : TileType.Solid;
-    const sourceHeight = trap.z === 120 ? context.source?.z ?? trap.z : trap.z;
-    const floorHeight = (sourceHeight >> 2) << 3;
+    const floorHeightIndex = trap.z >> 3;
     for (let offsetX = 0; offsetX <= trap.x; offsetX += 1) {
       for (let offsetY = 0; offsetY <= trap.y; offsetY += 1) {
-        const tile = tileAt(this.level, context.triggerX + offsetX, context.triggerY + offsetY);
+        const tileX = context.triggerX + offsetX;
+        const tileY = context.triggerY + offsetY;
+        const tile = tileAt(this.level, tileX, tileY);
         if (!tile) continue;
-        tile.type = type;
-        tile.floorHeight = floorHeight;
+        if (encodedType <= TileType.SlopeW) tile.type = encodedType as TileType;
+        if (floorHeightIndex <= 0x0e) this.setTileFloorHeight(tileX, tileY, floorHeightIndex << 3);
         if (textureIndex < this.level.floorTextureMap.length) {
           tile.floorTexture = this.level.floorTextureMap[textureIndex]!;
         }
@@ -484,16 +756,117 @@ export class ActivationSystem {
     this.callbacks.terrainChanged?.();
   }
 
-  private activateCreateObjectTrap(trap: LevelObject, context: ActivationContext): void {
+  private setTileFloorHeight(tileX: number, tileY: number, floorHeight: number): boolean {
+    const tile = tileAt(this.level, tileX, tileY);
+    if (!tile) return false;
+    const previousHeight = tile.floorHeight;
+    if (previousHeight === floorHeight) return true;
+    tile.floorHeight = floorHeight;
+    for (const object of [...this.level.objects]) {
+      const majorClass = object.itemId >> 6;
+      if (majorClass === 5 || majorClass === 6) continue;
+      if (!this.objectMovesWithChangedTile(object, tileX, tileY, previousHeight, floorHeight)) continue;
+      let moved = false;
+      if (floorHeight > previousHeight) {
+        const destroyed = floorHeight + (this.world.objectHeight?.(object.itemId) ?? 0) >= 0x7f
+          ? this.world.crushObject?.(object) ?? false
+          : false;
+        if (destroyed) continue;
+        if (object.z < floorHeight) {
+          object.z = floorHeight;
+          moved = true;
+        }
+      } else if (floorHeight < previousHeight && object.z === previousHeight) {
+        object.z = floorHeight;
+        moved = true;
+      }
+      if (!moved) continue;
+      if (tile.type === TileType.Solid && object.listIndex >= 0x100) this.deleteObjectRecord(object);
+      else this.world.refreshObject(object);
+    }
+    const player = this.callbacks.playerPosition?.();
+    if (player?.height !== undefined) {
+      const playerTileX = Math.floor(player.worldX);
+      const playerTileY = Math.floor(player.mapY);
+      const playerZ = Math.round(player.height / HEIGHT_SCALE);
+      const playerX = Math.max(0, Math.min(7, Math.round((player.worldX - playerTileX) * 8 - 1)));
+      const playerY = Math.max(0, Math.min(7, Math.round((player.mapY - playerTileY) * 8 - 1)));
+      const playerObject: LevelObject = {
+        listIndex: 0,
+        itemId: 0x7f,
+        flags: 0,
+        enchanted: false,
+        doorDirection: false,
+        tileX: playerTileX,
+        tileY: playerTileY,
+        x: playerX,
+        y: playerY,
+        z: playerZ,
+        heading: 0,
+        next: 0,
+        owner: 0,
+        specialLink: 0,
+        quality: 0,
+        hidden: false,
+        quantityFlag: true,
+      };
+      if (this.objectMovesWithChangedTile(playerObject, tileX, tileY, previousHeight, floorHeight)) {
+        if (
+          floorHeight > previousHeight &&
+          floorHeight + (this.world.objectHeight?.(0x7f) ?? 32) >= 0x7f
+        ) this.callbacks.damagePlayer?.(0xff, false);
+        if (floorHeight > previousHeight && playerZ < floorHeight) {
+          this.callbacks.raisePlayerTo?.(floorHeight);
+        }
+      }
+    }
+    return true;
+  }
+
+  private objectMovesWithChangedTile(
+    object: LevelObject,
+    changedTileX: number,
+    changedTileY: number,
+    previousHeight: number,
+    floorHeight: number,
+  ): boolean {
+    if (Math.abs(object.tileX - changedTileX) > 1 || Math.abs(object.tileY - changedTileY) > 1) return false;
+    if (object.tileX === changedTileX && object.tileY === changedTileY) return true;
+    if (previousHeight <= floorHeight) {
+      if (object.z < previousHeight || object.z >= floorHeight) return false;
+    } else if (object.z !== previousHeight) {
+      return false;
+    }
+    const radius = this.world.objectRadius?.(object.itemId) ?? 0;
+    const relativeX = (object.tileX - changedTileX) * 8 + object.x;
+    const relativeY = (object.tileY - changedTileY) * 8 + object.y;
+    const overlapsX = relativeX >= -radius && relativeX <= 7 + radius;
+    const overlapsY = relativeY >= -radius && relativeY <= 7 + radius;
+    return overlapsX && overlapsY;
+  }
+
+  private activateCreateObjectTrap(trap: LevelObject, context: ActivationContext): boolean {
+    const random = this.callbacks.random ?? Math.random;
+    if (sourceRandomModulo(random, 63) < trap.quality) return false;
+    if (trap.specialLink === 0 || trap.quantityFlag) return false;
     const template = this.objectAt(trap.specialLink);
-    if (!template) return;
-    const roll = Math.floor((this.callbacks.random?.() ?? Math.random()) * 64);
-    if (roll <= trap.quality) return;
+    if (!template) return false;
+    if (template.mobile) {
+      const position = this.callbacks.playerPosition?.();
+      if (position && this.level.objects.some((object) => (
+        object !== template && object.mobile?.spawnedCritter === true &&
+        Math.abs(object.tileX + (object.x + 0.5) / 8 - position.worldX) <= 4 &&
+        Math.abs(object.tileY + (object.y + 0.5) / 8 - position.mapY) <= 4
+      ))) return false;
+    }
+    if (sourceRandomModulo(random, 63) < trap.quality) return false;
     const created = this.world.createObject?.(template, context.triggerX, context.triggerY);
     if (created) {
       this.dynamicObjects.set(created.listIndex, created);
       this.callbacks.objectCreated?.(created);
+      return true;
     }
+    return false;
   }
 
   private activateSetVariableTrap(trap: LevelObject): void {
@@ -525,9 +898,8 @@ export class ActivationSystem {
   private checkVariableTrap(trap: LevelObject): boolean {
     const expected = this.variableTrapValue(trap);
     if (trap.z === 0) return this.state.bitVariables.has(expected);
-    if (trap.heading === 0) return this.state.variables[trap.z] === expected;
     let actual = 0;
-    for (let index = trap.z; index < trap.z + trap.heading; index += 1) {
+    for (let index = trap.z; index <= trap.z + trap.heading; index += 1) {
       const value = this.state.variables[index] ?? 0;
       if (trap.x !== 0) actual += value;
       else actual = (actual << 3) | (value & 7);
@@ -539,21 +911,96 @@ export class ActivationSystem {
     return ((trap.quality & 0x3f) << 8) | ((trap.owner & 0x1f) << 3) | (trap.y & 7);
   }
 
-  private cloneDynamicObject(template: LevelObject): LevelObject {
-    const clone = { ...template, listIndex: this.nextDynamicIndex-- };
-    this.dynamicObjects.set(clone.listIndex, clone);
-    return clone;
+  private removeTrapChain(trap: LevelObject, removing = new Set<number>()): void {
+    if (removing.has(trap.listIndex)) return;
+    removing.add(trap.listIndex);
+    let references = trap.flags;
+    if (references > 0) {
+      for (const object of this.reachableObjectsInSourceOrder()) {
+        if (references === 0) break;
+        if (!isTrigger(object) || object.specialLink !== trap.listIndex) continue;
+        this.deleteObjectRecord(object);
+        references -= 1;
+      }
+    }
+    const linkedHead = trap.specialLink;
+    trap.specialLink = 0;
+    this.clearLinkedList(linkedHead, removing);
+    this.deleteObjectRecord(trap);
   }
 
-  private deactivate(object: LevelObject, source: LevelObject | undefined): void {
-    this.inactive.add(object.listIndex);
-    if (source?.specialLink === object.listIndex) source.specialLink = 0;
+  private removeTriggerChain(trigger: LevelObject, removing: Set<number>): void {
+    if (removing.has(trigger.listIndex)) return;
+    removing.add(trigger.listIndex);
+    const trap = this.objectAt(trigger.specialLink);
+    if (trap && isTrap(trap) && trap.flags === 1) {
+      removing.delete(trigger.listIndex);
+      this.removeTrapChain(trap, removing);
+      return;
+    }
+    this.deleteObjectRecord(trigger);
+    if (trap && isTrap(trap) && trap.flags > 0) trap.flags -= 1;
+  }
+
+  private clearLinkedList(headIndex: number, removing: Set<number>): void {
+    const object = this.objectAt(headIndex);
+    if (!object || removing.has(object.listIndex)) return;
+    if (object.next !== 0) this.clearLinkedList(object.next, removing);
+    if (isTrap(object)) {
+      this.removeTrapChain(object, removing);
+      return;
+    }
+    if (isTrigger(object)) {
+      this.removeTriggerChain(object, removing);
+      return;
+    }
+    removing.add(object.listIndex);
+    if (!object.quantityFlag && object.specialLink !== 0) {
+      this.clearLinkedList(object.specialLink, removing);
+    }
+    this.deleteObjectRecord(object);
+  }
+
+  private reachableObjectsInSourceOrder(): LevelObject[] {
+    const result: LevelObject[] = [];
+    const visited = new Set<number>();
+    const visitList = (headIndex: number): void => {
+      let index = headIndex;
+      const chain = new Set<number>();
+      while (index !== 0 && !chain.has(index)) {
+        chain.add(index);
+        if (visited.has(index)) return;
+        const object = this.objectAt(index);
+        if (!object) return;
+        visited.add(index);
+        result.push(object);
+        if (!object.quantityFlag && object.specialLink !== 0) visitList(object.specialLink);
+        index = object.next;
+      }
+    };
+    for (let tileX = 0; tileX < 64; tileX += 1) {
+      for (let tileY = 0; tileY < 64; tileY += 1) {
+        visitList(this.level.tiles[tileY * 64 + tileX]?.objectList ?? 0);
+      }
+    }
+    for (const object of this.level.objects) visitList(object.listIndex);
+    return result;
+  }
+
+  private deleteObjectRecord(object: LevelObject): void {
+    this.activeMoveTriggers.delete(object.listIndex);
+    this.dynamicObjects.delete(object.listIndex);
+    if (this.world.deleteObject) this.world.deleteObject(object);
+    else this.world.removeFromWorld(object);
+    if (object.listIndex > 0 && this.level.objectTable[object.listIndex] === object) {
+      releaseLevelObject(this.level, object);
+    }
   }
 
   private objectAt(index: number): LevelObject | undefined {
     const dynamic = this.dynamicObjects.get(index);
     if (dynamic) return dynamic;
-    return index > 0 && index < this.level.objectTable.length
+    return isLevelObjectAllocated(this.level, index)
       ? this.level.objectTable[index]
       : undefined;
   }

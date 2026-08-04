@@ -60,6 +60,16 @@ function wrapLine(text: string, maximumCharacters: number): string[] {
   return lines;
 }
 
+export function appendBitmapMessageLines(
+  history: readonly string[],
+  text: string,
+  maximumLines = 4,
+  maximumCharacters = 65,
+): string[] {
+  const added = text.split("\n").flatMap((line) => wrapLine(line, maximumCharacters));
+  return [...history, ...added].slice(-maximumLines);
+}
+
 export function drawBitmapText(
   context: CanvasRenderingContext2D,
   font: BitmapFont,
@@ -106,9 +116,20 @@ export function bitmapTextWidth(font: BitmapFont, text: string): number {
   return Math.max(maximum, Math.max(0, width - 1));
 }
 
+const SOURCE_MESSAGE_EVENT = "underworld-source-message";
+
+export function postBitmapMessage(source: HTMLElement, text: string): void {
+  source.textContent = text.trimEnd();
+  source.dispatchEvent(new CustomEvent<string>(SOURCE_MESSAGE_EVENT, { detail: source.textContent }));
+}
+
 export class BitmapMessageRenderer {
   private readonly context: CanvasRenderingContext2D;
   private readonly observer: MutationObserver;
+  private readonly explicitMessageListener: EventListener;
+  private history: string[];
+  private firstMutation = true;
+  private pendingExplicitMessages = 0;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -118,25 +139,52 @@ export class BitmapMessageRenderer {
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Bitmap message canvas is unavailable");
     this.context = context;
-    this.observer = new MutationObserver(() => this.render());
+    this.history = appendBitmapMessageLines([], source.textContent ?? "");
+    this.explicitMessageListener = (event) => {
+      if (!(event instanceof CustomEvent) || typeof event.detail !== "string") return;
+      if (this.firstMutation) {
+        this.history = [];
+        this.firstMutation = false;
+      }
+      this.pendingExplicitMessages += 1;
+      this.history = appendBitmapMessageLines(this.history, event.detail);
+      this.render();
+    };
+    source.addEventListener(SOURCE_MESSAGE_EVENT, this.explicitMessageListener);
+    this.observer = new MutationObserver(() => {
+      if (this.pendingExplicitMessages > 0) {
+        this.pendingExplicitMessages = 0;
+        return;
+      }
+      if (this.firstMutation) {
+        this.history = [];
+        this.firstMutation = false;
+      }
+      this.history = appendBitmapMessageLines(this.history, this.source.textContent ?? "");
+      this.render();
+    });
     this.observer.observe(source, { childList: true, characterData: true, subtree: true });
     this.render();
   }
 
   disconnect(): void {
     this.observer.disconnect();
+    this.source.removeEventListener(SOURCE_MESSAGE_EVENT, this.explicitMessageListener);
   }
 
   render(): void {
     this.context.clearRect(0, 0, this.canvas.width, this.canvas.height);
     this.context.fillStyle = this.source.classList.contains("error") ? "#ffb37b" : "#b8ad8d";
-    const lines = (this.source.textContent ?? "")
-      .split("\n")
-      .flatMap((line) => wrapLine(line, 65))
-      .slice(-4);
     const lineHeight = this.font.height + 1;
-    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-      drawBitmapText(this.context, this.font, lines[lineIndex]!, 0, lineIndex * lineHeight, this.context.fillStyle as string);
+    for (let lineIndex = 0; lineIndex < this.history.length; lineIndex += 1) {
+      drawBitmapText(
+        this.context,
+        this.font,
+        this.history[lineIndex]!,
+        0,
+        lineIndex * lineHeight,
+        this.context.fillStyle as string,
+      );
     }
   }
 }
