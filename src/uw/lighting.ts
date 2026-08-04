@@ -294,6 +294,17 @@ export function sourceTileWithinView(
   return Math.max(0, Math.min(15, Math.trunc(distanceBand))) <= profile.viewingDistance;
 }
 
+/**
+ * Wall-mounted decal classes the source renders as texture-mapped polygons
+ * with terrain vertex shade rather than as distance-shaded sprites: levers,
+ * switches, writing, and the special tmap panels.
+ */
+export function sourceObjectUsesTerrainShade(itemId: number): boolean {
+  return itemId === 0x161 || itemId === 0x162 || itemId === 0x166 ||
+    itemId === 0x16e || itemId === 0x16f ||
+    (itemId >= 0x170 && itemId <= 0x17f);
+}
+
 export function sourceObjectShadeLevel(
   profile: Pick<ShadeProfile, "shading" | "startingLevel" | "startDistance">,
   cameraWorldX: number,
@@ -1551,15 +1562,30 @@ export class PaletteLightingRenderer {
             root.getWorldPosition(this.sourceObjectPosition);
             objectHeight = this.sourceObjectPosition.y;
           }
-          shadeLevel = sourceObjectShadeLevel(
-            this.profiles[this.lightProfile]!,
-            camera.position.x,
-            -camera.position.z,
-            camera.position.y,
-            position.worldX,
-            position.mapY,
-            objectHeight,
-          );
+          // Wall-mounted decals - levers, switches, writing, and the special
+          // tmap panels - are drawn by the source as texture-mapped polygons
+          // carrying the terrain's transformed-vertex shade, not as sprites
+          // with the object distance shade. Shading them as objects left them
+          // visibly brighter or darker than the wall they sit on.
+          shadeLevel = sourceObjectUsesTerrainShade(object.itemId)
+            ? sourceTerrainVertexShadeLevel(
+                this.profiles[this.lightProfile]!,
+                camera.position.x,
+                -camera.position.z,
+                camera.position.y,
+                position.worldX,
+                position.mapY,
+                objectHeight,
+              )
+            : sourceObjectShadeLevel(
+                this.profiles[this.lightProfile]!,
+                camera.position.x,
+                -camera.position.z,
+                camera.position.y,
+                position.worldX,
+                position.mapY,
+                objectHeight,
+              );
           objectShades.set(root, shadeLevel);
         }
         swapped.push({ node, material: node.material });
