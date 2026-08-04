@@ -249,7 +249,12 @@ function drawIndexedText(
         ) target[destinationY * SCREEN_WIDTH + destinationX] = color;
       }
     }
-    cursorX += glyph.width + 1;
+    // The stored glyph width is the advance and already carries the trailing
+    // gap column, exactly as drawBitmapText documents. The extra pixel that
+    // used to be added here made the drawn text one pixel per character wider
+    // than bitmapTextWidth measures, which pushed every centred introduction
+    // line right of centre by half that difference.
+    cursorX += glyph.width;
   }
 }
 
