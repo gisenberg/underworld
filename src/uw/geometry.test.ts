@@ -88,4 +88,48 @@ describe("UW1 level geometry", () => {
       }
     }
   });
+
+  it("marks every diagonal horizontal triangle for complete-polygon software shading", () => {
+    const level: Level = {
+      index: 0,
+      tiles: Array.from({ length: MAP_SIZE * MAP_SIZE }, () => tile(TileType.Solid)),
+      objects: [],
+      objectTable: [],
+      wallTextureMap: [0],
+      floorTextureMap: [0],
+      doorTextureMap: [],
+      automap: new Uint8Array(MAP_SIZE * MAP_SIZE),
+      mapNotes: [],
+    };
+    const expectedModes = new Map([
+      ["10,20", 2],
+      ["11,20", 3],
+      ["12,20", 4],
+      ["13,20", 5],
+    ]);
+    for (const [offset, type] of [
+      TileType.DiagonalSE,
+      TileType.DiagonalSW,
+      TileType.DiagonalNW,
+      TileType.DiagonalNE,
+    ].entries()) {
+      level.tiles[20 * MAP_SIZE + 10 + offset] = tile(type);
+    }
+
+    const texture = new THREE.Texture();
+    const meshes = buildLevelMeshes(level, [texture], [texture]);
+    for (const child of meshes.group.children.filter((node) =>
+      node.name.startsWith("f:") || node.name.startsWith("c:"))) {
+      const geometry = (child as THREE.Mesh).geometry;
+      const sourceTiles = geometry.getAttribute("sourceTile");
+      const sourceRasterPolygon = geometry.getAttribute("sourceRasterPolygon");
+      const counts = new Map<string, number>();
+      for (let vertex = 0; vertex < sourceTiles.count; vertex += 1) {
+        const key = `${sourceTiles.getX(vertex)},${sourceTiles.getY(vertex)}`;
+        expect(sourceRasterPolygon.getX(vertex)).toBe(expectedModes.get(key));
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+      expect(counts).toEqual(new Map([...expectedModes.keys()].map((key) => [key, 3])));
+    }
+  });
 });

@@ -49,6 +49,8 @@ const PILLAR_ID = 0x160;
 const BRIDGE_ID = 0x164;
 const DOOR_WIDTH = 1 / 2;
 const DOOR_HEIGHT = 13 / 16;
+const DOOR_GROUND_OVERLAP = 1 / 256;
+const BRIDGE_HEIGHT = 1 / 16;
 const DOOR_FRAME_SECONDS = 64 / SOURCE_PIT_HZ;
 const DOOR_OPEN_ANGLE = 5 * 0x1000 * Math.PI * 2 / 0x10000;
 const PORTCULLIS_LIFT = 4 * 0x30 / 0x100;
@@ -1643,12 +1645,12 @@ function addBridge(group: THREE.Group, level: Level, object: LevelObject, assets
     mappedTextureTransparent: textureSelector < 2,
   });
   const bridge = exactBridge ?? new THREE.Mesh(
-    new THREE.BoxGeometry(1, 1 / 16, 1),
+    new THREE.BoxGeometry(1, BRIDGE_HEIGHT, 1),
     basicMaterial(texture, textureSelector < 2),
   );
   bridge.position.set(
     object.tileX + 0.5,
-    object.z * HEIGHT_SCALE + (exactBridge ? 0 : 1 / 32),
+    object.z * HEIGHT_SCALE + (exactBridge ? 0 : BRIDGE_HEIGHT / 2),
     -(object.tileY + 0.5),
   );
   bridge.name = objectName(object);
@@ -1896,23 +1898,21 @@ function buildDoor(
   const frameCenter: MapPoint = (object.heading & 2) === 0
     ? { x: object.tileX + 0.5, y: object.tileY + (object.y + 1) / 8 }
     : { x: object.tileX + (object.x + 1) / 8, y: object.tileY + 0.5 };
-  const floorHeight = tile.floorHeight * HEIGHT_SCALE;
-  const bridge = level.objects.find((candidate) => (
-    candidate.itemId === BRIDGE_ID &&
-    candidate.tileX === object.tileX &&
-    candidate.tileY === object.tileY
-  ));
-  const baseHeight = bridge ? bridge.z * HEIGHT_SCALE : floorHeight;
+  // Door tiles are commonly solid map placeholders whose floor height does
+  // not match the traversable threshold. The renderer uses the door record's
+  // packed Z, which also moves with the record when terrain traps carry it.
+  const baseHeight = object.z * HEIGHT_SCALE;
+  const renderedBaseHeight = baseHeight - DOOR_GROUND_OVERLAP;
   const ceiling = CEILING_HEIGHT * HEIGHT_SCALE;
 
-  const frameHeight = ceiling - baseHeight;
+  const frameHeight = ceiling - renderedBaseHeight;
   const exactFrame = buildBuiltInModelGroup(assets.builtInModels[0x01], assets, {
     mappedTextureOverride: wallTexture,
     mappedTextureTransparent: false,
     variableCeilingHeight: frameHeight,
   });
   const frame = exactFrame ?? new THREE.Group();
-  frame.position.set(frameCenter.x, baseHeight, -frameCenter.y);
+  frame.position.set(frameCenter.x, renderedBaseHeight, -frameCenter.y);
   frame.rotation.y = closedAngle;
   frame.name = `${objectName(object)} frame`;
   if (!exactFrame) {
@@ -1937,7 +1937,7 @@ function buildDoor(
   const portcullis = style === PORTCULLIS_STYLE;
   const hinge = portcullis ? frameCenter : along(frameCenter, closedAngle, -DOOR_WIDTH / 2);
   const pivot = new THREE.Group();
-  pivot.position.set(hinge.x, baseHeight, -hinge.y);
+  pivot.position.set(hinge.x, renderedBaseHeight, -hinge.y);
   pivot.rotation.y = closedAngle;
   pivot.name = `${objectName(object)} leaf`;
   const exactLeaf = buildBuiltInModelGroup(

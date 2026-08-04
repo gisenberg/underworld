@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { parsePalette } from "./formats";
 import {
   SOURCE_TERRAIN_RENDER_SCALE,
+  attachSourceReducedPaletteIndices,
   attachSourcePaletteIndices,
   injectSourceTerrainTextureInterpolation,
   parsePaletteLighting,
@@ -14,12 +15,12 @@ import {
   sourceStaticObjectCoordinates,
   sourceTerrainIndexAndShade,
   sourceTerrainSurfaceShade,
-  sourceTerrainFloorUv,
+  sourceTerrainUsesReducedTexture,
   sourceTerrainTexelCentredUv,
   sourceTerrainVertexShadeLevel,
   sourceTerrainUsesPerspective,
-  sourceTerrainWallUvFlipped,
   sourcePaletteIndexTexture,
+  sourceReducedPaletteIndexTexture,
   sourceTileDistanceBand,
   sourceTileWithinView,
   sourceTransferColourIndex,
@@ -49,8 +50,10 @@ describe("UW1 palette lighting", () => {
       startingLevel: 5,
       startDistance: -3,
       viewingDistance: 3,
-      textureDistance: 16,
+      flatFillCutoff: 16,
+      reducedTextureCutoff: 16,
     });
+    expect(lighting.profiles[3]).toMatchObject({ flatFillCutoff: 16, reducedTextureCutoff: 15 });
     expect([...lighting.profiles[0]!.levels]).toEqual([5, 11, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15]);
     expect([...lighting.profiles[6]!.levels]).toEqual([0, 3, 6, 9, 12, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15]);
     expect(sourceObjectShadeLevel(lighting.profiles[0]!, 0, 0, 0, 0, 0, 0)).toBe(5);
@@ -110,7 +113,7 @@ describe("UW1 palette lighting", () => {
     expect(attached.flipY).toBe(true);
   });
 
-  it("uses affine wall UVs while retaining depth-correct floor UVs", () => {
+  it("uses the complete software-polygon raster for detailed terrain", () => {
     const shader = {
       vertexShader: "void main() {\n#include <project_vertex>\n}",
       fragmentShader: "void main() {}",
@@ -126,7 +129,8 @@ describe("UW1 palette lighting", () => {
     expect(shader.fragmentShader).toContain("sourceTerrainView");
     expect(shader.fragmentShader).toContain("112.0 - gl_FragCoord.y");
     expect(shader.fragmentShader).not.toContain("centreDelta");
-    expect(shader.fragmentShader).toContain("mappedUv.x = 1.0 - mappedUv.x");
+    expect(shader.fragmentShader).not.toContain("mappedUv.x = 1.0 - mappedUv.x");
+    expect(shader.fragmentShader).not.toContain("sourceTerrainFloorUv");
     expect(shader.fragmentShader).toContain("mappedUv.y = 1.0 - mappedUv.y");
     expect(shader.fragmentShader).toContain("float textureUnits = sourceRasterFace < 0.5 ? 31.0 : 63.0");
     expect(shader.fragmentShader).toContain("float textureSize = sourceRasterFace < 0.5 ? 32.0 : 64.0");
@@ -138,6 +142,11 @@ describe("UW1 palette lighting", () => {
     expect(shader.fragmentShader).toContain("verticesA[index].w");
     expect(shader.fragmentShader).toContain("uniform mat4 sourceTerrainView");
     expect(shader.fragmentShader).toContain("sourceRasterPolygonValid > 0.5");
+    expect(shader.fragmentShader).toContain("mappedUv = sourceWallRasterUv(mappedUv)");
+    expect(shader.fragmentShader).not.toContain("if (sourceRasterFace > 0.5) mappedUv");
+    expect(shader.fragmentShader).not.toContain("sourceRasterFace > 0.5 && perspective < 0.5");
+    expect(shader.fragmentShader).toContain("float polygonMode = floor(sourceRasterPolygonValid + 0.5)");
+    expect(shader.fragmentShader).toContain("countA = 3");
     expect(shader.fragmentShader).toContain("float firstRow = floor(firstPoint.y + 65.0 / 65536.0)");
     expect(shader.fragmentShader).toContain("float leftPixel = floor(left.x + 65.0 / 65536.0)");
     expect(shader.fragmentShader).toContain("sourceRasterFixedStep(firstPoint.x, secondPoint.x, rowCount, 1.0)");
@@ -189,21 +198,6 @@ describe("UW1 palette lighting", () => {
     expect(sourceTerrainVertexShadeLevel(profile, 0, 0, 0, 40, 40, 4)).toBe(15);
   });
 
-  it("matches the wall texture orientation selected by each cardinal view", () => {
-    expect([1, 2, 3, 4].filter((face) => sourceTerrainWallUvFlipped(face, 0))).toEqual([2]);
-    expect([1, 2, 3, 4].filter((face) => sourceTerrainWallUvFlipped(face, 1))).toEqual([4]);
-    expect([1, 2, 3, 4].filter((face) => sourceTerrainWallUvFlipped(face, 2))).toEqual([1]);
-    expect([1, 2, 3, 4].filter((face) => sourceTerrainWallUvFlipped(face, 3))).toEqual([3]);
-  });
-
-  it("matches the floor command's four camera-cardinal flag mappings", () => {
-    const corners: Array<[number, number]> = [[0, 0], [1, 0], [1, 1], [0, 1]];
-    expect(corners.map(([u, v]) => sourceTerrainFloorUv(u, v, 0))).toEqual([[0, 0], [1, 0], [1, 1], [0, 1]]);
-    expect(corners.map(([u, v]) => sourceTerrainFloorUv(u, v, 1))).toEqual([[0, 1], [0, 0], [1, 0], [1, 1]]);
-    expect(corners.map(([u, v]) => sourceTerrainFloorUv(u, v, 2))).toEqual([[1, 1], [0, 1], [0, 0], [1, 0]]);
-    expect(corners.map(([u, v]) => sourceTerrainFloorUv(u, v, 3))).toEqual([[1, 0], [1, 1], [0, 1], [0, 0]]);
-  });
-
   it("uses raw high-detail terrain until the source flat-fill cutoff", () => {
     expect(sourceTerrainIndexAndShade(150, 77, 14, 16)).toEqual({ index: 150, shade: 0 });
     expect(sourceTerrainIndexAndShade(150, 77, 14, 14)).toEqual({ index: 77, shade: 10 });
@@ -212,6 +206,17 @@ describe("UW1 palette lighting", () => {
     expect(sourceTerrainSurfaceShade(11, 6, 16, 2)).toBe(6);
     expect(sourceTerrainSurfaceShade(11, 6, 16, 0, true)).toBe(6);
     expect(sourceTerrainSurfaceShade(15, 10, 14, 0)).toBe(11);
+  });
+
+  it("selects the executable's reduced terrain archives at the second SHADES cutoff", () => {
+    expect(sourceTerrainUsesReducedTexture(14, 15)).toBe(false);
+    expect(sourceTerrainUsesReducedTexture(15, 15)).toBe(true);
+    const full = new THREE.Texture();
+    const reduced = new THREE.Texture();
+    attachSourcePaletteIndices(full, new Uint8Array(32 * 32), 32, 32);
+    const reducedIndices = attachSourcePaletteIndices(reduced, new Uint8Array(16 * 16).fill(7), 16, 16);
+    attachSourceReducedPaletteIndices(full, reduced);
+    expect(sourceReducedPaletteIndexTexture(full)).toBe(reducedIndices);
   });
 
   it("matches the software rasterizer's adaptive perspective branch", () => {

@@ -248,6 +248,47 @@ describe("category-specific world objects", () => {
     expect(leaf?.position.y).toBe(0.75);
   });
 
+  it("overlaps closed door leaves with their floor by one model-space raster unit", () => {
+    const level = parseLevel(archive, 0);
+    const door = level.objects.find((object) => (
+      object.itemId >= 0x140 && object.itemId < 0x148 && (object.itemId & 7) !== 6
+    ))!;
+    const world = new WorldObjects(level, {
+      ...assets,
+      builtInModels: parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE"))),
+    });
+    let leaf: THREE.Object3D | undefined;
+    world.group.traverse((node) => {
+      const runtime = node.userData.door as { object?: LevelObject; leaf?: THREE.Object3D } | undefined;
+      if (runtime?.object === door) leaf = runtime.leaf;
+    });
+    world.group.updateMatrixWorld(true);
+    const bounds = new THREE.Box3().setFromObject(leaf!);
+    const floor = level.tiles[door.tileY * 64 + door.tileX]!.floorHeight * HEIGHT_SCALE;
+    expect(bounds.min.y).toBeCloseTo(floor - 1 / 256);
+  });
+
+  it("uses authored door Z when the solid doorway tile has a different floor", () => {
+    const level = parseLevel(archive, 1);
+    const door = level.objects.find((object) => (
+      object.itemId === 0x140 && object.tileX === 30 && object.tileY === 57
+    ))!;
+    const tileFloor = level.tiles[door.tileY * 64 + door.tileX]!.floorHeight * HEIGHT_SCALE;
+    expect(door.z * HEIGHT_SCALE).not.toBe(tileFloor);
+    const world = new WorldObjects(level, {
+      ...assets,
+      builtInModels: parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE"))),
+    });
+    let leaf: THREE.Object3D | undefined;
+    world.group.traverse((node) => {
+      const runtime = node.userData.door as { object?: LevelObject; leaf?: THREE.Object3D } | undefined;
+      if (runtime?.object === door) leaf = runtime.leaf;
+    });
+    world.group.updateMatrixWorld(true);
+    const bounds = new THREE.Box3().setFromObject(leaf!);
+    expect(bounds.min.y).toBeCloseTo(door.z * HEIGHT_SCALE - 1 / 256);
+  });
+
   it("swings an authored open hinged door through five source 0x1000 angle steps", () => {
     const level = parseLevel(archive, 6);
     const openDoor = level.objects.find((object) => object.itemId === 0x148)!;

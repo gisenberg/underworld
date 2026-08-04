@@ -6,7 +6,7 @@ import {
 } from "./model-shader";
 import { sourceRandomModulo } from "./rng";
 import { SOURCE_TERRAIN_RENDER_SCALE } from "./rendering";
-import { sourceTileVisibility } from "./visibility";
+import { sourceTileVisibilityWithProjectionOverlap } from "./visibility";
 
 export { SOURCE_TERRAIN_RENDER_SCALE } from "./rendering";
 
@@ -15,8 +15,8 @@ export interface ShadeProfile {
   startingLevel: number;
   startDistance: number;
   viewingDistance: number;
-  textureDistance: number;
-  unknown: number;
+  flatFillCutoff: number;
+  reducedTextureCutoff: number;
   levels: Uint8Array;
 }
 
@@ -121,7 +121,10 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
   );
   shader.fragmentShader = `
     uniform sampler2D sourceTerrainRasterModes;
-    uniform float sourceCardinal;
+    uniform sampler2D sourceTerrainTileShades;
+    uniform sampler2D sourceTerrainReducedIndexMap;
+    uniform float sourceTerrainReducedIndexValid;
+    uniform float sourceTerrainReducedTextureCutoff;
     uniform mat4 sourceTerrainView;
     uniform vec3 sourceTerrainShadeProfile;
     varying vec2 sourceAffineUvTimesClipW;
@@ -140,21 +143,6 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       return sourceRasterTrunc(deltaFixed / divisor) / (units * 65536.0);
     }
     ${SOURCE_TERRAIN_SHADE_GLSL}
-    float sourceTerrainWallUvFlipped(float face, float cardinal) {
-      face = floor(face + 0.5);
-      cardinal = floor(cardinal + 0.5);
-      return cardinal < 0.5 ? step(1.5, face) * step(face, 2.5)
-        : cardinal < 1.5 ? step(3.5, face) * step(face, 4.5)
-        : cardinal < 2.5 ? step(0.5, face) * step(face, 1.5)
-        : step(2.5, face) * step(face, 3.5);
-    }
-    vec2 sourceTerrainFloorUv(vec2 uv, float cardinal) {
-      cardinal = floor(cardinal + 0.5);
-      return cardinal < 0.5 ? uv
-        : cardinal < 1.5 ? vec2(uv.y, 1.0 - uv.x)
-        : cardinal < 2.5 ? vec2(1.0 - uv.x, 1.0 - uv.y)
-        : vec2(1.0 - uv.y, uv.x);
-    }
     vec4 sourceWallViewVertex(float worldX, float mapY, float height) {
       vec3 viewPosition = (sourceTerrainView * vec4(worldX, height, -mapY, 1.0)).xyz;
       vec3 cameraPosition = sourceTerrainCameraPosition(viewPosition);
@@ -300,6 +288,31 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       uvsA[2] = vec2(1.0, 0.0);
       uvsA[3] = vec2(0.0, 0.0);
       int countA = 4;
+      float polygonMode = floor(sourceRasterPolygonValid + 0.5);
+      if (polygonMode > 1.5) {
+        vec4 corner2 = verticesA[2];
+        vec4 corner3 = verticesA[3];
+        vec2 cornerUv2 = uvsA[2];
+        vec2 cornerUv3 = uvsA[3];
+        if (polygonMode < 2.5) {
+          // South-west, south-east, north-east.
+        } else if (polygonMode < 3.5) {
+          // South-west, south-east, north-west.
+          verticesA[2] = corner3;
+          uvsA[2] = cornerUv3;
+        } else if (polygonMode < 4.5) {
+          // South-west, north-east, north-west.
+          verticesA[1] = corner2;
+          uvsA[1] = cornerUv2;
+          verticesA[2] = corner3;
+          uvsA[2] = cornerUv3;
+        } else {
+          // North-west, south-east, north-east.
+          verticesA[0] = corner3;
+          uvsA[0] = cornerUv3;
+        }
+        countA = 3;
+      }
       int countB = 0;
       float textureUnits = sourceRasterFace < 0.5 ? 31.0 : 63.0;
       sourceWallClipPlane(verticesA, uvsA, countA, 0.0, textureUnits, verticesB, uvsB, countB);
@@ -355,11 +368,8 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       )).r;
       vec2 mappedUv = perspective > 0.5 ? perspectiveUv : sourceAffineUvTimesClipW / sourceAffineClipW;
       if (sourceRasterPolygonValid > 0.5) {
-        vec2 wallUv = sourceWallRasterUv(mappedUv);
-        if (sourceRasterFace > 0.5 && perspective < 0.5) mappedUv = wallUv;
+        mappedUv = sourceWallRasterUv(mappedUv);
       }
-      if (sourceRasterFace < 0.5) mappedUv = sourceTerrainFloorUv(mappedUv, sourceCardinal);
-      if (sourceTerrainWallUvFlipped(sourceRasterFace, sourceCardinal) > 0.5) mappedUv.x = 1.0 - mappedUv.x;
       // The software rasterizer treats archive row zero as texture coordinate zero.
       // Three.js uploads these palette textures with flipY enabled, so invert V here
       // to preserve the source row direction in the palette-index pass.
@@ -369,25 +379,18 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
       float textureSize = sourceRasterFace < 0.5 ? 32.0 : 64.0;
       return (mappedUv * (textureSize - 1.0) + 0.5) / textureSize;
     }
+    vec2 sourceTerrainReducedUv(vec2 fullUv) {
+      float fullSize = sourceRasterFace < 0.5 ? 32.0 : 64.0;
+      vec2 unitUv = (fullUv * fullSize - 0.5) / (fullSize - 1.0);
+      return (unitUv * 15.0 + 0.5) / 16.0;
+    }
+    float sourceTerrainTileShadeLevel() {
+      return floor(texture2D(
+        sourceTerrainTileShades,
+        (sourceRasterTile + 0.5) / 64.0
+      ).r * 255.0 + 0.5);
+    }
   ` + shader.fragmentShader;
-}
-
-export function sourceTerrainWallUvFlipped(sourceFace: number, cardinal: number): boolean {
-  const face = Math.trunc(sourceFace);
-  return face === [2, 4, 1, 3][Math.trunc(cardinal) & 3];
-}
-
-export function sourceTerrainFloorUv(
-  u: number,
-  v: number,
-  cardinal: number,
-): [u: number, v: number] {
-  switch (Math.trunc(cardinal) & 3) {
-    case 1: return [v, 1 - u];
-    case 2: return [1 - u, 1 - v];
-    case 3: return [1 - v, u];
-    default: return [u, v];
-  }
 }
 
 export function sourceTerrainTexelCentredUv(value: number, size = 64): number {
@@ -472,26 +475,31 @@ export function sourceTerrainIndexAndShade(
   sourceIndex: number,
   representativeIndex: number,
   shadeLevel: number,
-  textureDistance: number,
+  flatFillCutoff: number,
 ): { index: number; shade: number } {
   const index = Math.max(0, Math.min(0xff, Math.trunc(sourceIndex)));
   const representative = Math.max(0, Math.min(0xff, Math.trunc(representativeIndex)));
   const shade = Math.max(0, Math.min(0x0f, Math.trunc(shadeLevel)));
-  const threshold = Math.max(0, Math.trunc(textureDistance));
+  const threshold = Math.max(0, Math.trunc(flatFillCutoff));
   if (shade < threshold) return { index, shade: 0 };
   return { index: representative, shade: Math.max(0, shade - 4) };
+}
+
+export function sourceTerrainUsesReducedTexture(shadeLevel: number, reducedTextureCutoff: number): boolean {
+  const shade = Math.max(0, Math.min(15, Math.trunc(shadeLevel)));
+  return shade >= Math.max(0, Math.trunc(reducedTextureCutoff));
 }
 
 export function sourceTerrainSurfaceShade(
   tileShade: number,
   vertexShade: number,
-  textureDistance: number,
+  flatFillCutoff: number,
   sourceFace: number,
   sourceCeiling = false,
 ): number {
   const tile = Math.max(0, Math.min(15, Math.trunc(tileShade)));
   const vertex = Math.max(0, Math.min(15, Math.trunc(vertexShade)));
-  if (tile >= Math.max(0, Math.trunc(textureDistance))) return Math.max(0, tile - 4);
+  if (tile >= Math.max(0, Math.trunc(flatFillCutoff))) return Math.max(0, tile - 4);
   return Math.trunc(sourceFace) === 0 && !sourceCeiling ? tile : vertex;
 }
 
@@ -658,8 +666,8 @@ export function parsePaletteLighting(
       startingLevel: unsigned16(shadesBytes, offset + 2) & 0x0f,
       startDistance: signed16(shadesBytes, offset + 4),
       viewingDistance: unsigned16(shadesBytes, offset + 6) & 0x0f,
-      textureDistance: unsigned16(shadesBytes, offset + 8),
-      unknown: unsigned16(shadesBytes, offset + 10),
+      flatFillCutoff: unsigned16(shadesBytes, offset + 8),
+      reducedTextureCutoff: unsigned16(shadesBytes, offset + 10),
     };
     profiles.push({ ...base, levels: shadeLevels(base) });
   }
@@ -687,6 +695,7 @@ function dataTexture(data: Uint8Array, width: number, height: number, format: TH
 }
 
 const sourcePaletteIndexTextures = new WeakMap<THREE.Texture, THREE.DataTexture>();
+const sourceReducedPaletteIndexTextures = new WeakMap<THREE.Texture, THREE.DataTexture>();
 
 export function attachSourcePaletteIndices(
   texture: THREE.Texture,
@@ -708,6 +717,19 @@ export function attachSourcePaletteIndices(
 
 export function sourcePaletteIndexTexture(texture: THREE.Texture): THREE.DataTexture | undefined {
   return sourcePaletteIndexTextures.get(texture);
+}
+
+export function attachSourceReducedPaletteIndices(
+  texture: THREE.Texture,
+  reducedTexture: THREE.Texture,
+): void {
+  const reducedIndices = sourcePaletteIndexTexture(reducedTexture);
+  if (!reducedIndices) throw new Error("Reduced source texture has no palette-index attachment");
+  sourceReducedPaletteIndexTextures.set(texture, reducedIndices);
+}
+
+export function sourceReducedPaletteIndexTexture(texture: THREE.Texture): THREE.DataTexture | undefined {
+  return sourceReducedPaletteIndexTextures.get(texture);
 }
 
 function createColourIndexLookup(palette: Uint8Array): THREE.DataTexture {
@@ -763,6 +785,7 @@ export class PaletteLightingRenderer {
   private readonly terrainRasterModeUniform: { value: THREE.Texture };
   private readonly terrainViewUniform = { value: new THREE.Matrix4() };
   private readonly terrainShadeProfileUniform = { value: new THREE.Vector3() };
+  private readonly terrainReducedTextureCutoffUniform = { value: 16 };
   private readonly profiles: readonly ShadeProfile[];
   private readonly postScene = new THREE.Scene();
   private readonly postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
@@ -779,6 +802,7 @@ export class PaletteLightingRenderer {
     bindings: Array<{
       material: THREE.Material;
       indexMap: { value: THREE.Texture | null };
+      reducedIndexMap: { value: THREE.Texture | null };
       paletteIndex: { value: number };
       terrainRepresentative: { value: number };
       valid: { value: number };
@@ -793,6 +817,7 @@ export class PaletteLightingRenderer {
   private readonly terrainVisibilityMaterials = new WeakSet<THREE.Material>();
   private readonly terrainVisibilityTextureUniform: { value: THREE.Texture };
   private readonly terrainCardinalUniform = { value: 0 };
+  private readonly terrainCardinalOverlapUniform = { value: 0 };
   private level: Level;
   private lightProfile = 0;
   private hallucinating = false;
@@ -915,13 +940,16 @@ export class PaletteLightingRenderer {
         uniform sampler2D sourceVisibility;
         uniform sampler2D sourceTileShades;
         uniform float sourceCardinal;
+        uniform float sourceCardinalOverlap;
         ${SOURCE_TERRAIN_VISIBILITY_GLSL}
         void main() {
           float flags = floor(texture2D(
             sourceVisibility,
             (tileCoordinate + 0.5) / 64.0
           ).r * 255.0 + 0.5);
-          if (sourceTerrainFaceVisible(flags, tileFace, sourceCardinal) < 0.5) discard;
+          float sourceFaceVisible = sourceTerrainFaceVisible(flags, tileFace, sourceCardinal);
+          if (sourceCardinalOverlap > 0.5 && flags > 127.5) sourceFaceVisible = 1.0;
+          if (sourceFaceVisible < 0.5) discard;
           float shade = floor(texture2D(
             sourceTileShades,
             (tileCoordinate + 0.5) / 64.0
@@ -937,6 +965,7 @@ export class PaletteLightingRenderer {
         sourceVisibility: this.terrainVisibilityTextureUniform,
         sourceTileShades: { value: this.visibleTileShadeTexture },
         sourceCardinal: this.terrainCardinalUniform,
+        sourceCardinalOverlap: this.terrainCardinalOverlapUniform,
       },
       side: THREE.DoubleSide,
     });
@@ -948,10 +977,10 @@ export class PaletteLightingRenderer {
     const paletteTexture = dataTexture(palettePixels, 256, palettes.length, THREE.RGBAFormat);
     paletteTexture.colorSpace = THREE.SRGBColorSpace;
     const profilePixels = new Uint8Array(8 * 16);
-    const textureDistancePixels = new Uint8Array(8);
+    const flatFillCutoffPixels = new Uint8Array(8);
     for (let profile = 0; profile < 8; profile += 1) {
       profilePixels.set(lighting.profiles[profile]!.levels, profile * 16);
-      textureDistancePixels[profile] = Math.min(0xff, lighting.profiles[profile]!.textureDistance);
+      flatFillCutoffPixels[profile] = Math.min(0xff, lighting.profiles[profile]!.flatFillCutoff);
     }
 
     this.material = new THREE.ShaderMaterial({
@@ -971,7 +1000,7 @@ export class PaletteLightingRenderer {
         monochromeMappings: { value: dataTexture(lighting.monochromeMappings, 256, 16, THREE.RedFormat) },
         transferMappings: { value: dataTexture(lighting.transferMappings, 256, XFER_TABLE_COUNT, THREE.RedFormat) },
         shadeProfiles: { value: dataTexture(profilePixels, 16, 8, THREE.RedFormat) },
-        terrainTextureDistances: { value: dataTexture(textureDistancePixels, 8, 1, THREE.RedFormat) },
+        terrainFlatFillCutoffs: { value: dataTexture(flatFillCutoffPixels, 8, 1, THREE.RedFormat) },
         lightProfile: { value: this.lightProfile },
         visibleTiles: { value: this.visibleTileTexture },
         monochrome: { value: false },
@@ -1003,7 +1032,7 @@ export class PaletteLightingRenderer {
         uniform sampler2D monochromeMappings;
         uniform sampler2D transferMappings;
         uniform sampler2D shadeProfiles;
-        uniform sampler2D terrainTextureDistances;
+        uniform sampler2D terrainFlatFillCutoffs;
         uniform float lightProfile;
         uniform sampler2D visibleTiles;
         uniform bool monochrome;
@@ -1095,14 +1124,13 @@ export class PaletteLightingRenderer {
           if (terrainSurface) {
             shadeLevel = floor(encodedSourceTile.a * 255.0 + 0.5);
             float terrainFace = floor(encodedSourceTile.b * 255.0 + 0.5) - 193.0;
-            float textureDistance = floor(texture2D(
-              terrainTextureDistances,
+            float flatFillCutoff = floor(texture2D(
+              terrainFlatFillCutoffs,
               vec2((lightProfile + 0.5) / 8.0, 0.5)
             ).r * 255.0 + 0.5);
-            if (shadeLevel < textureDistance) {
-              // Textured walls derive and scanline-interpolate transformed
-              // vertex shades. Floor F32 commands retain the LOS tile row,
-              // while ceiling F32 commands carry internal terrain face 6.
+            if (shadeLevel < flatFillCutoff) {
+              // Wall and ceiling commands carry transformed-vertex shades.
+              // Floor F32 commands retain the LOS workspace's tile shade.
               if (terrainFace > 0.5) {
                 shadeLevel = floor(encodedSourceIndex.g * 255.0 + 0.5);
               }
@@ -1156,6 +1184,7 @@ export class PaletteLightingRenderer {
   private updateTerrainShadeProfile(profile: number): void {
     const shade = this.profiles[profile]!;
     this.terrainShadeProfileUniform.value.set(shade.shading, shade.startingLevel, shade.startDistance);
+    this.terrainReducedTextureCutoffUniform.value = shade.reducedTextureCutoff;
   }
 
   setLevel(level: Level): void {
@@ -1171,6 +1200,7 @@ export class PaletteLightingRenderer {
       previousCompile(shader, renderer);
       shader.uniforms.sourceVisibility = this.terrainVisibilityTextureUniform;
       shader.uniforms.sourceCardinal = this.terrainCardinalUniform;
+      shader.uniforms.sourceCardinalOverlap = this.terrainCardinalOverlapUniform;
       shader.vertexShader = `
         attribute vec2 sourceTile;
         attribute float sourceFace;
@@ -1187,6 +1217,7 @@ export class PaletteLightingRenderer {
         : "uniform float sourceCardinal;";
       shader.fragmentShader = `
         uniform sampler2D sourceVisibility;
+        uniform float sourceCardinalOverlap;
         ${cardinalDeclaration}
         varying vec2 sourceVisibilityTile;
         varying float sourceVisibilityFace;
@@ -1198,11 +1229,15 @@ export class PaletteLightingRenderer {
             sourceVisibility,
             (sourceVisibilityTile + 0.5) / 64.0
           ).r * 255.0 + 0.5);
-          if (sourceTerrainFaceVisible(
+          float sourceFaceVisible = sourceTerrainFaceVisible(
             sourceVisibilityFlags,
             sourceVisibilityFace,
             sourceCardinal
-          ) < 0.5) discard;`,
+          );
+          if (sourceCardinalOverlap > 0.5 && sourceVisibilityFlags > 127.5) {
+            sourceFaceVisible = 1.0;
+          }
+          if (sourceFaceVisible < 0.5) discard;`,
       );
     };
     material.customProgramCacheKey = () => `${previousCacheKey()}|source-terrain-visibility-v1`;
@@ -1220,7 +1255,7 @@ export class PaletteLightingRenderer {
   private updateSourceVisibility(camera: THREE.PerspectiveCamera): void {
     camera.getWorldDirection(this.cameraDirection);
     const yaw = Math.atan2(-this.cameraDirection.x, -this.cameraDirection.z);
-    const result = sourceTileVisibility(
+    const result = sourceTileVisibilityWithProjectionOverlap(
       this.level,
       this.profiles[this.lightProfile]!,
       camera.position.x,
@@ -1230,6 +1265,7 @@ export class PaletteLightingRenderer {
     this.visibleTilePixels.set(result.tileFlags);
     this.visibleTileShadePixels.set(result.tileShades);
     this.terrainCardinalUniform.value = result.cardinal;
+    this.terrainCardinalOverlapUniform.value = result.projectionOverlap ? 1 : 0;
     this.visibleTileTexture.needsUpdate = true;
     this.visibleTileShadeTexture.needsUpdate = true;
   }
@@ -1494,6 +1530,7 @@ export class PaletteLightingRenderer {
   private createSourceIndexMaterial(source: THREE.Material, terrain: boolean): {
     material: THREE.Material;
     indexMap: { value: THREE.Texture | null };
+    reducedIndexMap: { value: THREE.Texture | null };
     paletteIndex: { value: number };
     terrainRepresentative: { value: number };
     valid: { value: number };
@@ -1504,6 +1541,11 @@ export class PaletteLightingRenderer {
     const vertexShaded = source.userData.sourcePaletteVertexShade === true;
     const modelPlaneVisibility = source.userData[SOURCE_MODEL_VISIBILITY_KEY] === true;
     const indexMap = { value: mapped ? sourcePaletteIndexTexture(sourceWithMap.map!) ?? null : null };
+    const reducedIndexMap = {
+      value: mapped
+        ? sourceReducedPaletteIndexTexture(sourceWithMap.map!) ?? indexMap.value
+        : null,
+    };
     const paletteIndex = { value: Number(source.userData.sourcePaletteIndex ?? 0) };
     const terrainRepresentative = {
       value: terrain && indexMap.value
@@ -1533,6 +1575,14 @@ export class PaletteLightingRenderer {
       if (terrain && mapped) shader.uniforms.sourceTerrainRasterModes = this.terrainRasterModeUniform;
       if (terrain && mapped) shader.uniforms.sourceTerrainView = this.terrainViewUniform;
       if (terrain && mapped) shader.uniforms.sourceTerrainShadeProfile = this.terrainShadeProfileUniform;
+      if (terrain && mapped) shader.uniforms.sourceTerrainTileShades = { value: this.visibleTileShadeTexture };
+      if (terrain && mapped) shader.uniforms.sourceTerrainReducedIndexMap = reducedIndexMap;
+      if (terrain && mapped) shader.uniforms.sourceTerrainReducedIndexValid = {
+        value: reducedIndexMap.value === indexMap.value ? 0 : 1,
+      };
+      if (terrain && mapped) {
+        shader.uniforms.sourceTerrainReducedTextureCutoff = this.terrainReducedTextureCutoffUniform;
+      }
       if (terrain && mapped) {
         shader.vertexShader = `
           uniform vec3 sourceTerrainShadeProfile;
@@ -1585,10 +1635,31 @@ export class PaletteLightingRenderer {
             ${terrain ? "sourceTerrainMapUv(vMapUv)" : "vMapUv"}
           ).r * 255.0 + 0.5)`
         : "sourcePaletteIndex";
+      const terrainIndexExpression = `
+        vec2 exactSourceTerrainUv = sourceTerrainMapUv(vMapUv);
+        float fullSourcePaletteIndex = floor(texture2D(
+          sourcePaletteIndexMap,
+          exactSourceTerrainUv
+        ).r * 255.0 + 0.5);
+        float reducedSourcePaletteIndex = floor(texture2D(
+          sourceTerrainReducedIndexMap,
+          sourceTerrainReducedUv(exactSourceTerrainUv)
+        ).r * 255.0 + 0.5);
+        float reducedTexture = sourceTerrainReducedIndexValid * step(
+          sourceTerrainReducedTextureCutoff,
+          sourceTerrainTileShadeLevel()
+        );
+        float exactSourcePaletteIndex = mix(
+          fullSourcePaletteIndex,
+          reducedSourcePaletteIndex,
+          reducedTexture
+        );`;
       shader.fragmentShader = shader.fragmentShader.replace(
         "#include <opaque_fragment>",
         `
-          float exactSourcePaletteIndex = ${indexExpression};
+          ${terrain && mapped
+            ? terrainIndexExpression
+            : `float exactSourcePaletteIndex = ${indexExpression};`}
           if (sourcePaletteIndexValid < 0.5) {
             gl_FragColor = vec4(0.0);
           } else {
@@ -1616,11 +1687,11 @@ export class PaletteLightingRenderer {
       if (modelPlaneVisibility) injectSourceModelVisibility(shader);
     };
     material.customProgramCacheKey = () => (
-      `source-palette-index-v5:${mapped ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
+      `source-palette-index-v6:${mapped ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
       `${modelPlaneVisibility ? "model-plane" : "ordinary"}:${terrain ? "terrain-raster" : "ordinary-raster"}`
     );
     material.needsUpdate = true;
-    return { material, indexMap, paletteIndex, terrainRepresentative, valid, maskTransfer };
+    return { material, indexMap, reducedIndexMap, paletteIndex, terrainRepresentative, valid, maskTransfer };
   }
 
   private sourceIndexMaterials(
@@ -1651,6 +1722,9 @@ export class PaletteLightingRenderer {
         indexMaterial.map = sourceMaterial.map;
         binding.indexMap.value = sourceMaterial.map
           ? sourcePaletteIndexTexture(sourceMaterial.map) ?? null
+          : null;
+        binding.reducedIndexMap.value = sourceMaterial.map
+          ? sourceReducedPaletteIndexTexture(sourceMaterial.map) ?? binding.indexMap.value
           : null;
         binding.terrainRepresentative.value = terrain && binding.indexMap.value
           ? Number((binding.indexMap.value.image.data as Uint8Array)[0] ?? 0)

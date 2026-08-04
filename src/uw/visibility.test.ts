@@ -10,7 +10,13 @@ import {
   type Tile,
 } from "./formats";
 import { parsePaletteLighting, type ShadeProfile } from "./lighting";
-import { sourceCameraYawRaw, sourceTerrainFaceVisible, sourceTileVisibility } from "./visibility";
+import {
+  sourceCameraYawRaw,
+  sourceTerrainFaceVisible,
+  sourceTerrainRemapFaceFlags,
+  sourceTileVisibility,
+  sourceTileVisibilityWithProjectionOverlap,
+} from "./visibility";
 
 function tile(type: TileType = TileType.Open): Tile {
   return {
@@ -48,8 +54,8 @@ const profile: ShadeProfile = {
   startingLevel: 0,
   startDistance: 0,
   viewingDistance: 7,
-  textureDistance: 16,
-  unknown: 0,
+  flatFillCutoff: 16,
+  reducedTextureCutoff: 0,
   levels: Uint8Array.from({ length: 16 }, (_, index) => index > 7 ? 15 : index),
 };
 
@@ -99,6 +105,39 @@ describe("source tile visibility", () => {
     expect(sourceTerrainFaceVisible(0xa0, 2, 2)).toBe(false);
     expect(sourceTerrainFaceVisible(0x88, 1, 0)).toBe(true);
     expect(sourceTerrainFaceVisible(0xc4, 5, 0)).toBe(true);
+    expect(sourceTerrainFaceVisible(sourceTerrainRemapFaceFlags(0xc4, 0, 3), 5, 3)).toBe(true);
+  });
+
+  it("keeps the outgoing diagonal face through the cardinal projection overlap", () => {
+    const data = "original/UW/DATA";
+    const exactLevel = parseLevel(
+      new Uint8Array(readFileSync(`${data}/LEV.ARK`)),
+      0,
+      parseTerrainTypes(new Uint8Array(readFileSync(`${data}/TERRAIN.DAT`))),
+    );
+    const lighting = parsePaletteLighting(
+      new Uint8Array(readFileSync(`${data}/LIGHT.DAT`)),
+      new Uint8Array(readFileSync(`${data}/SHADES.DAT`)),
+      new Uint8Array(readFileSync(`${data}/MONO.DAT`)),
+      new Uint8Array(readFileSync(`${data}/XFER.DAT`)),
+    );
+    const before = sourceTileVisibilityWithProjectionOverlap(
+      exactLevel,
+      lighting.profiles[0]!,
+      32.5,
+      2.5,
+      0.784,
+    );
+    const after = sourceTileVisibilityWithProjectionOverlap(
+      exactLevel,
+      lighting.profiles[0]!,
+      32.5,
+      2.5,
+      0.787,
+    );
+    const diagonalTile = 3 * MAP_SIZE + 30;
+    expect(sourceTerrainFaceVisible(before.tileFlags[diagonalTile]!, 5, before.cardinal)).toBe(true);
+    expect(sourceTerrainFaceVisible(after.tileFlags[diagonalTile]!, 5, after.cardinal)).toBe(true);
   });
 
   it("terminates the LOS workspace at the selected profile's darkness row", () => {

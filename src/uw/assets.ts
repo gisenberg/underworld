@@ -34,6 +34,7 @@ import { parseBuiltInModels, type BuiltInModel } from "./models";
 import { parseBitmapFont, type BitmapFont } from "./bitmap-font";
 import { TextureAnimation } from "./texture-animation";
 import {
+  attachSourceReducedPaletteIndices,
   attachSourcePaletteIndices,
   parsePaletteLighting,
   type PaletteLightingData,
@@ -259,6 +260,8 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     auxiliaryPalettes,
     wallArchive,
     floorArchive,
+    reducedWallArchive,
+    reducedFloorArchive,
     levelArchive,
     objects,
     animoGraphics,
@@ -309,6 +312,8 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     loadBytes("/DATA/ALLPALS.DAT"),
     loadBytes("/DATA/W64.TR"),
     loadBytes("/DATA/F32.TR"),
+    loadBytes("/DATA/W16.TR"),
+    loadBytes("/DATA/F16.TR"),
     loadBytes("/DATA/LEV.ARK"),
     loadBytes("/DATA/OBJECTS.GR"),
     loadBytes("/DATA/ANIMO.GR"),
@@ -398,11 +403,30 @@ export async function loadGameAssets(levelIndex = 0): Promise<GameAssets> {
     [0x22, { paletteStart: 48, frameCount: 4, forward: true }],
     [0x29, { paletteStart: 16, frameCount: 8, forward: false }],
   ]);
+  const wallTextures = createTextures(parseTextureArchive(wallArchive), palette, textureAnimation, wallAnimations);
+  const floorTextures = createTextures(parseTextureArchive(floorArchive), palette, textureAnimation, floorAnimations);
+  const reducedWallTextures = createTextures(
+    parseTextureArchive(reducedWallArchive),
+    palette,
+    textureAnimation,
+    wallAnimations,
+  );
+  const reducedFloorTextures = createTextures(
+    parseTextureArchive(reducedFloorArchive),
+    palette,
+    textureAnimation,
+    floorAnimations,
+  );
+  if (wallTextures.length !== reducedWallTextures.length || floorTextures.length !== reducedFloorTextures.length) {
+    throw new Error("Reduced terrain texture archives do not match their full-resolution archives");
+  }
+  wallTextures.forEach((texture, index) => attachSourceReducedPaletteIndices(texture, reducedWallTextures[index]!));
+  floorTextures.forEach((texture, index) => attachSourceReducedPaletteIndices(texture, reducedFloorTextures[index]!));
 
   return {
     level,
-    wallTextures: createTextures(parseTextureArchive(wallArchive), palette, textureAnimation, wallAnimations),
-    floorTextures: createTextures(parseTextureArchive(floorArchive), palette, textureAnimation, floorAnimations),
+    wallTextures,
+    floorTextures,
     objectTextures: createFrameTextures(objectFrames, palette),
     objectFrames,
     animoTextures: createFrameTextures(animoFrames, palette),

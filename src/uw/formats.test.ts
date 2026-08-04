@@ -40,12 +40,18 @@ describe("original Ultima Underworld binary formats", () => {
   it("decodes all wall and floor texture records", () => {
     const walls = parseTextureArchive(dataPath("W64.TR"));
     const floors = parseTextureArchive(dataPath("F32.TR"));
+    const reducedWalls = parseTextureArchive(dataPath("W16.TR"));
+    const reducedFloors = parseTextureArchive(dataPath("F16.TR"));
     expect(walls.resolution).toBe(64);
     expect(walls.textures).toHaveLength(210);
     expect(walls.textures[0]).toHaveLength(4096);
     expect(floors.resolution).toBe(32);
     expect(floors.textures).toHaveLength(52);
     expect(floors.textures[0]).toHaveLength(1024);
+    expect(reducedWalls.resolution).toBe(16);
+    expect(reducedWalls.textures).toHaveLength(210);
+    expect(reducedFloors.resolution).toBe(16);
+    expect(reducedFloors.textures).toHaveLength(52);
   });
 
   it("classifies water and lava through the original terrain table", () => {

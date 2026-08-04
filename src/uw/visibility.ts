@@ -28,6 +28,13 @@ const VISIBILITY_FLAGS = [
   0xbf, 0x9f, 0xb7, 0x9f, 0xb7, 0x9f, 0xb7,
 ] as const;
 const TILE_WALL_FLAGS = [0x1e, 0x00, 0x13, 0x15, 0x0b, 0x0d, 0x20, 0x20, 0x20, 0x20] as const;
+const TERRAIN_FACE_MASKS = [
+  [0, 0x08, 0x20, 0x10, 0x00],
+  [0, 0x00, 0x10, 0x08, 0x20],
+  [0, 0x20, 0x08, 0x00, 0x10],
+  [0, 0x10, 0x00, 0x20, 0x08],
+] as const;
+const SOURCE_CARDINAL_BOUNDARY_OVERLAP = Math.PI * 0x40 / 0x8000;
 
 interface VisionParameters {
   next: number;
@@ -54,6 +61,7 @@ export interface SourceVisibilityResult {
   shadeData: Uint8Array;
   cardinal: number;
   distance: number;
+  projectionOverlap?: boolean;
 }
 
 function signed16(value: number): number {
@@ -147,14 +155,23 @@ export function sourceTerrainFaceVisible(flags: number, sourceFace: number, card
   const face = Math.trunc(sourceFace);
   if (face === 0) return true;
   if (face === 5) return (flags & 0x44) === 0x44;
-  const masks = [
-    [0, 0x08, 0x20, 0x10, 0x00],
-    [0, 0x00, 0x10, 0x08, 0x20],
-    [0, 0x20, 0x08, 0x00, 0x10],
-    [0, 0x10, 0x00, 0x20, 0x08],
-  ] as const;
-  const mask = masks[Math.trunc(cardinal) & 3]![face] ?? 0;
+  const mask = TERRAIN_FACE_MASKS[Math.trunc(cardinal) & 3]![face] ?? 0;
   return mask !== 0 && (flags & mask) !== 0;
+}
+
+export function sourceTerrainRemapFaceFlags(
+  flags: number,
+  sourceCardinal: number,
+  targetCardinal: number,
+): number {
+  if ((flags & 0x80) === 0) return 0;
+  let remapped = 0x80;
+  for (let face = 1; face <= 4; face += 1) {
+    if (!sourceTerrainFaceVisible(flags, face, sourceCardinal)) continue;
+    remapped |= TERRAIN_FACE_MASKS[Math.trunc(targetCardinal) & 3]![face]!;
+  }
+  if (sourceTerrainFaceVisible(flags, 5, sourceCardinal)) remapped |= 0x44;
+  return remapped;
 }
 
 export function sourceTileVisibility(
@@ -487,4 +504,41 @@ export function sourceTileVisibility(
     }
   }
   return { visibleTiles, tileFlags, tileShades, shadeData, cardinal, distance: maximumDistance };
+}
+
+export function sourceTileVisibilityWithProjectionOverlap(
+  level: Level,
+  profile: ShadeProfile,
+  cameraWorldX: number,
+  cameraMapY: number,
+  cameraYaw: number,
+): SourceVisibilityResult {
+  const primary = sourceTileVisibility(level, profile, cameraWorldX, cameraMapY, cameraYaw);
+  const quarterTurn = Math.PI / 2;
+  const boundary = Math.PI / 4 + Math.round((cameraYaw - Math.PI / 4) / quarterTurn) * quarterTurn;
+  const boundaryDelta = Math.atan2(Math.sin(cameraYaw - boundary), Math.cos(cameraYaw - boundary));
+  if (Math.abs(boundaryDelta) > SOURCE_CARDINAL_BOUNDARY_OVERLAP) return primary;
+
+  const sourceAngleStep = Math.PI / 0x8000;
+  const companionYaw = boundary + (boundaryDelta <= 0 ? sourceAngleStep : -sourceAngleStep);
+  const companion = sourceTileVisibility(level, profile, cameraWorldX, cameraMapY, companionYaw);
+  if (companion.cardinal === primary.cardinal) return primary;
+  primary.projectionOverlap = true;
+
+  for (let tileIndex = 0; tileIndex < primary.tileFlags.length; tileIndex += 1) {
+    const companionFlags = sourceTerrainRemapFaceFlags(
+      companion.tileFlags[tileIndex]!,
+      companion.cardinal,
+      primary.cardinal,
+    );
+    if ((companionFlags & 0x80) === 0) continue;
+    const primaryVisible = (primary.tileFlags[tileIndex]! & 0x80) !== 0;
+    primary.tileFlags[tileIndex] = primary.tileFlags[tileIndex]! | companionFlags;
+    primary.visibleTiles[tileIndex] = 0xff;
+    primary.tileShades[tileIndex] = primaryVisible
+      ? Math.min(primary.tileShades[tileIndex]!, companion.tileShades[tileIndex]!)
+      : companion.tileShades[tileIndex]!;
+  }
+  primary.distance = Math.max(primary.distance, companion.distance);
+  return primary;
 }
