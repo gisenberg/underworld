@@ -85,6 +85,19 @@ export class SourceSoundEffects {
     );
   }
 
+  /**
+   * Resumes the effects context from a user gesture. Browsers keep a context
+   * created before any interaction suspended, and the opportunistic resume in
+   * `play` runs outside a gesture, where the browser may deny it.
+   */
+  async resume(): Promise<void> {
+    if (this.context.state === "suspended") await this.context.resume();
+  }
+
+  get contextState(): AudioContextState {
+    return this.context.state;
+  }
+
   play(soundId: number, velocityOffset = 0): boolean {
     if (!this.enabled || !Number.isInteger(soundId)) return false;
     const sound = this.sounds[soundId];

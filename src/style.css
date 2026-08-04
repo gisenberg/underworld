@@ -216,3 +216,26 @@ body {
     display: none;
   }
 }
+
+#game-start {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 20;
+  padding: 0.75rem 3rem;
+  font: inherit;
+  font-size: 1.5rem;
+  letter-spacing: 0.1em;
+  color: #e8dcc4;
+  background: #1a1612;
+  border: 2px solid #6b5a3e;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+#game-start:hover,
+#game-start:focus-visible {
+  background: #2a2419;
+  border-color: #9a8256;
+}

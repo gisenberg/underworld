@@ -132,6 +132,23 @@ async function start(): Promise<void> {
   if (!hudContext) throw new Error("2D canvas is unavailable");
 
   const search = new URLSearchParams(window.location.search);
+
+  // Audio contexts created before the first user gesture start suspended, and
+  // resuming them later from scattered input hooks proved hit or miss. Gating
+  // the whole boot behind a Play click guarantees every context is created
+  // inside a granted gesture. Capture harnesses have no user and no need for
+  // audio, so they skip the gate.
+  if (!search.has("capture")) {
+    const gameStart = requiredElement<HTMLButtonElement>("#game-start");
+    message.hidden = true;
+    gameStart.hidden = false;
+    await new Promise<void>((resolve) => {
+      gameStart.addEventListener("click", () => resolve(), { once: true });
+    });
+    gameStart.remove();
+    message.hidden = false;
+  }
+
   const requestedSaveSlot = Number(search.get("slot") ?? 1);
   let activeSaveSlot = Number.isInteger(requestedSaveSlot) && requestedSaveSlot >= 1 && requestedSaveSlot <= 4
     ? requestedSaveSlot
@@ -1503,6 +1520,7 @@ async function start(): Promise<void> {
 
   const resumeAudio = (): void => {
     void sourceMusic?.resume().catch(() => undefined);
+    void soundEffects?.resume().catch(() => undefined);
   };
   window.addEventListener("keydown", resumeAudio, { passive: true });
   shell.addEventListener("pointerdown", resumeAudio, { passive: true });
