@@ -260,6 +260,17 @@ They are evidence for one run on one machine, not fixtures.
 
 The renderer exposes this through `PaletteLightingRenderer.readSourceFrameBuffers`, reached from the page by loading with `?capture=1`.
 The hook is only installed when that parameter is present, so ordinary play carries no cost.
+It also exposes `saveNative`, which writes a DOS-format save for the current pose so the same state can be loaded into the original executable.
+
+### Native save export
+
+`scripts/export-native-save.mjs` poses the browser build, saves through the ordinary save path, and unpacks the resulting DOS archive into a `SAVE<n>` directory:
+
+```
+node scripts/export-native-save.mjs --out /path/to/UW --pose 32,2,0,0 --level 0 --slot 1
+```
+
+Dropping that directory beside `UW.EXE` makes the original game offer "Journey Onward".
 
 ### Motion invariants
 
@@ -311,15 +322,21 @@ The new shader was confirmed to compile and render in a headless WebGL context.
 
 ## Remaining gaps
 
-### 1. There is still no native oracle
+### 1. The native oracle is most of the way there, but not finished
 
-This is now the single largest gap.
-DOSBox is not installed here, so no capture from the original executable exists to compare against.
+This is still the single largest gap, though it is no longer blocked on tooling.
 
-The next pass should install DOSBox, load a fixed native save, and record the exact camera position, eye height, yaw, pitch, light profile, viewport dimensions, and simulation tick, then reproduce that state through the browser build's `?capture=1` hook.
-Compare palette indices before applying the display palette, crop the exact 172 by 112 viewport, and exclude cursor overlays.
+What now works:
 
-Until that exists, no claim of parity can be made from this repository's own evidence.
+- DOSBox-X runs `UW.EXE` headless on Xvfb. Two settings are required and both cost a day if missed: `mididevice=none`, because the ALSA sequencer open blocks startup and leaves a permanently black window, and a running window manager, because SDL needs real input focus.
+- `scripts/export-native-save.mjs` drives the browser build to a chosen pose and writes the four DOS save-directory files. The original executable accepts them: with the exported `SAVE1` present, its main menu offers "Journey Onward". That is a real end-to-end validation of the save encoder against the actual game.
+- The guest mouse can be aimed accurately. It ignores warped absolute positions, so pointer moves have to be delivered as relative motion with the pointer locked, after pinning to a corner.
+
+What does not work yet: UW1's main menu does not accept the synthesized click. The pointer lands exactly on "Journey Onward" and a press with a dwell still does not select it, so the run never reaches the dungeon and no native frame has been captured.
+
+Worth trying next: pressing the button while the pointer is still in motion, checking whether the menu wants the release at a slightly different position, DOSBox-X's own `autotype`, or bypassing the menu by reading the VGA framebuffer through the DOSBox-X debugger instead of driving the game at all.
+
+Until a native frame exists, no claim of parity can be made from this repository's own evidence, and the texel-ramp correction rests on the disassembly alone.
 
 ### 2. The shaded span routine is only partially traced
 

@@ -67,6 +67,12 @@ export interface CapturedSourceFrame {
 
 export interface SourceFrameCapture {
   setPose(worldX: number, mapY: number, yaw: number, pitch?: number): void;
+  /**
+   * Writes a DOS-format save for the current state. It lands in local storage
+   * under `nativeSaveStorageKey(slot)`, from where the frame oracle can load
+   * the same state into the original executable.
+   */
+  saveNative(slot: number): void;
   readFrame(): CapturedSourceFrame;
 }
 
@@ -1422,6 +1428,12 @@ async function start(): Promise<void> {
     window.uwSourceFrameCapture = {
       setPose: (worldX, mapY, yaw, pitch = 0) => {
         player.setPose(worldX, mapY, yaw, pitch);
+      },
+      saveNative: (slot) => {
+        // Reuses the ordinary save path, which also persists the DOS-format
+        // archive under nativeSaveStorageKey. The frame oracle reads it from
+        // there to boot the same state in the original executable.
+        interaction.callbacks.saveGame?.(slot);
       },
       readFrame: () => {
         const buffers = paletteLighting.readSourceFrameBuffers();

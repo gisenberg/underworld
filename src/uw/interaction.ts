@@ -1215,7 +1215,7 @@ export class InteractionController {
     private readonly canvas: HTMLCanvasElement,
     private readonly message: HTMLElement,
     private readonly quantityInput: HTMLInputElement,
-    private readonly callbacks: InteractionCallbacks,
+    readonly callbacks: InteractionCallbacks,
   ) {
     const source = callbacks.random as SourceRandomFunction | undefined;
     if (source?.nextInteger) this.nextRandom.nextInteger = source.nextInteger;
