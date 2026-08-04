@@ -262,7 +262,7 @@ async function start(): Promise<void> {
   const activationState = createActivationState();
   if (restoredSave) restoreActivationState(activationState, restoredSave);
   let playerInventoryProvider: () => readonly LevelObject[] = () => [];
-  let playerDamageHandler: (amount: number, poison: boolean) => void = () => undefined;
+  let playerDamageHandler: (amount: number, poison: boolean, damageType?: number) => void = () => undefined;
   let currentRuntime: LevelRuntime;
   let player: PlayerController;
   let interaction: InteractionController;
@@ -296,6 +296,21 @@ async function start(): Promise<void> {
     combatMusicTheme = theme;
     combatMusicDeadline = performance.now() + 0x0a00 / 256 * 1000;
     refreshMusicTheme();
+  };
+  const playGameplayCutscene = async (cutsceneNumber: number): Promise<void> => {
+    player.setEnabled(false);
+    if (document.pointerLockElement) await document.exitPointerLock();
+    shell.dataset.presentation = "true";
+    try {
+      await runSourceCutscene(presentation, cutsceneNumber, {
+        playMusicTheme: presentationMusic,
+        playSoundEffect: (soundId, velocityOffset) => soundEffects?.play(soundId, velocityOffset),
+      });
+    } finally {
+      shell.dataset.presentation = "false";
+      player.setEnabled(true);
+      refreshMusicTheme();
+    }
   };
   handleMusicThemeEnded = (theme): number => {
     if (
@@ -358,6 +373,7 @@ async function start(): Promise<void> {
     const savedLevel = restoredSave?.levels.find((level) => level.index === index);
     if (savedLevel) restoreLevel(assets.level, savedLevel);
     const meshes = buildLevelMeshes(assets.level, assets.wallTextures, assets.floorTextures);
+    let activation: ActivationSystem;
     const worldObjects = new WorldObjects(assets.level, assets, {
       damagePlayer: (damage, poisonDamage, equipmentDamage, damageType, poisonToughness) => {
         if (!player) return;
@@ -371,12 +387,14 @@ async function start(): Promise<void> {
       playerToughness: (bodyPart) => interaction?.combatToughnessForBodyPart(bodyPart) ?? 0,
       playerVisibilityScore: () => interaction?.visibilityScore ?? 15,
       playerQuietnessScore: () => player?.currentQuietnessScore ?? 0,
+      playerPosition: () => player?.basePosition ?? { worldX: -1, mapY: -1, height: 0 },
       worldChanged: updateRuntimeMetadata,
       critterDied: (object) => interaction?.handleCritterDeath(object),
       critterFatalHit: (object) => interaction?.handleCritterFatalHit(object),
       projectileHitObject: (projectile, target) => interaction?.handleProjectileHit(projectile, target) ?? false,
       projectileLanded: (object) => interaction?.handleProjectileLanded(object),
       objectBroken: (object) => interaction?.handleWorldObjectBroken(object),
+      objectUnlocked: (object) => activation.notify("unlock", object),
       critterKilled: (experience) => {
         if (!player) return;
         const progress = player.addExperience(experience);
@@ -388,6 +406,8 @@ async function start(): Promise<void> {
       talkToNpc: (object) => interaction?.startConversation(object),
       playSoundAt: (soundId, object) => {
         if (!player || !soundEffects) return;
+        view.dataset.lastWorldSound = String(soundId);
+        view.dataset.worldSoundCount = String(Number(view.dataset.worldSoundCount ?? 0) + 1);
         const listener = player.basePosition;
         soundEffects.playAt(
           soundId,
@@ -406,11 +426,14 @@ async function start(): Promise<void> {
       tybalOrbDestroyed: () => interaction?.isTybalOrbDestroyed ?? false,
       shakePlayer: (sourceTicks) => player?.shakeScreen(sourceTicks),
       combatMusic: triggerCombatMusic,
+      sleepPathTile: (critter, tileX, tileY) => {
+        interaction?.triggerWardForCritterAt(critter, tileX, tileY);
+      },
       random: sourceRandom,
     });
     if (savedLevel) worldObjects.restoreRemovedObjectIndices(savedLevel.removedObjectIndices);
     let runtime: LevelRuntime;
-    const activation = new ActivationSystem(assets.level, worldObjects, assets.strings, {
+    activation = new ActivationSystem(assets.level, worldObjects, assets.strings, {
       showMessage: (text) => { postBitmapMessage(message, text); },
       teleport: handleTeleport,
       inventory: () => playerInventoryProvider(),
@@ -434,13 +457,14 @@ async function start(): Promise<void> {
       objectCreated: () => {
         if (currentRuntime === runtime) updateRuntimeMetadata();
       },
-      damagePlayer: (amount, poison) => playerDamageHandler(amount, poison),
+      damagePlayer: (amount, poison, damageType) => playerDamageHandler(amount, poison, damageType),
       launchProjectile: (event) => { runtime.worldObjects.launchProjectile(event); },
       castSpell: (major, minor, trap) => {
         if (major === 5 && minor >= 1 && minor <= 4) {
           const projectileItemIds = [0x17, 0x15, 0x14, 0x16] as const;
+          const itemId = projectileItemIds[minor - 1]!;
           runtime.worldObjects.launchProjectile({
-            itemId: projectileItemIds[minor - 1]!,
+            itemId,
             tileX: trap.tileX,
             tileY: trap.tileY,
             offsetX: trap.x,
@@ -448,20 +472,11 @@ async function start(): Promise<void> {
             height: trap.z,
             heading: trap.heading,
             force: 20,
+            sourceMotionType: assets.specificObjectProperties.rangedProjectiles[itemId - 0x10]?.motionType,
+            sourcePitch: 0,
           });
         } else if (major === 14) {
-          void (async () => {
-            player.setEnabled(false);
-            if (document.pointerLockElement) await document.exitPointerLock();
-            shell.dataset.presentation = "true";
-            try {
-              await runSourceCutscene(presentation, minor, { playMusicTheme: presentationMusic });
-            } finally {
-              shell.dataset.presentation = "false";
-              player.setEnabled(true);
-              refreshMusicTheme();
-            }
-          })();
+          void playGameplayCutscene(minor);
         }
       },
       remoteView: (trap) => {
@@ -484,6 +499,7 @@ async function start(): Promise<void> {
         const object = assets.level.objectTable[listIndex];
         if (object?.mobile?.whoAmI === whoAmI) interaction?.startConversation(object);
       },
+      playCutscene: (cutsceneNumber) => { void playGameplayCutscene(cutsceneNumber); },
       quake: (shake, bounceIntensity) => {
         if (shake) player?.shakeScreen(0x1e);
         if (bounceIntensity !== undefined) player?.bounceFromQuake(bounceIntensity);
@@ -618,7 +634,7 @@ async function start(): Promise<void> {
       currentRuntime.worldObjects.surfaceAt(x, y, terrainHeight, maximumHeight, radius),
     () => {
       const position = player.basePosition;
-      currentRuntime.activation.runNearbyCreateObjectTraps(position.worldX, position.mapY);
+      currentRuntime.activation.runCreateObjectTraps(position.worldX, position.mapY);
     },
     sourceRandom,
     (x, y, floor, radius, motionX, motionY) =>
@@ -647,9 +663,9 @@ async function start(): Promise<void> {
     quantityInput,
     {
       consumeFood: (nutrition, itemId) => {
-        const consumed = player.consumeFood(nutrition, itemId);
-        if (consumed) interaction.setPlayerStatus(player.status);
-        return consumed;
+        const result = player.consumeFood(nutrition, itemId);
+        if (result.consumed) interaction.setPlayerStatus(player.status);
+        return result;
       },
       lightChanged: (brightness, monochrome = false) => {
         headLight.intensity = 3 + brightness * 0.8;
@@ -829,17 +845,59 @@ async function start(): Promise<void> {
         player.advanceTime(seconds);
         interaction.setPlayerStatus(player.status);
       },
-      sleepWithBedroll: () => {
+      sleepWithBedroll: (sleepMethod = 1) => {
         if (!player.canCamp) return "unsafe-terrain";
         const position = player.basePosition;
         if (currentRuntime.worldObjects.awareHostileNear(position.worldX, position.mapY)) {
           return "enemies-nearby";
         }
         currentRuntime.worldObjects.closeAllDoors();
-        const result = player.sleepWithBedroll();
         interaction.clearActiveSpellEffectsForSleep();
-        interaction.advanceLightSourcesForSleep(result);
-        currentRuntime.activation.runNearbyCreateObjectTraps(position.worldX, position.mapY);
+        let firstPhaseApplied = false;
+        const result = player.sleepWithBedroll(sleepMethod, sourceRandom, (firstHours) => {
+          interaction.advanceLightSourcesForSleepPhase(firstHours);
+          firstPhaseApplied = true;
+          const interrupted = currentRuntime.worldObjects.awakenHostileForSleep(
+            position.worldX,
+            position.mapY,
+            position.height,
+            sourceRandom,
+          );
+          if (!interrupted) {
+            currentRuntime.worldObjects.resetMobileObjectsAfterSleep(sourceRandom);
+            currentRuntime.activation.runCreateObjectTraps(position.worldX, position.mapY, true);
+          }
+          return interrupted;
+        });
+        if (!firstPhaseApplied) interaction.advanceLightSourcesForSleepPhase(result.firstHours);
+        interaction.advanceLightSourcesForSleepPhase(result.secondHours);
+        interaction.setPlayerStatus(player.status);
+        return result;
+      },
+      sleepFromAlcohol: () => {
+        const position = player.basePosition;
+        currentRuntime.worldObjects.closeAllDoors();
+        interaction.clearActiveSpellEffectsForSleep();
+        let firstPhaseApplied = false;
+        const result = player.sleepWithBedroll(-2, sourceRandom, (firstHours, vitality) => {
+          interaction.advanceLightSourcesForSleepPhase(firstHours);
+          firstPhaseApplied = true;
+          const surface = player.resolveAlcoholSleepSurface(vitality, sourceRandom);
+          if (surface.vitality === 0) return { vitality: 0, terminal: true };
+          const interrupted = currentRuntime.worldObjects.awakenHostileForSleep(
+            position.worldX,
+            position.mapY,
+            position.height,
+            sourceRandom,
+          );
+          if (!interrupted) {
+            currentRuntime.worldObjects.resetMobileObjectsAfterSleep(sourceRandom);
+            currentRuntime.activation.runCreateObjectTraps(position.worldX, position.mapY, true);
+          }
+          return { interrupted, vitality: surface.vitality };
+        });
+        if (!firstPhaseApplied) interaction.advanceLightSourcesForSleepPhase(result.firstHours);
+        interaction.advanceLightSourcesForSleepPhase(result.secondHours);
         interaction.setPlayerStatus(player.status);
         return result;
       },
@@ -873,28 +931,10 @@ async function start(): Promise<void> {
         };
       },
       playRepairCutscene: async () => {
-        player.setEnabled(false);
-        if (document.pointerLockElement) await document.exitPointerLock();
-        shell.dataset.presentation = "true";
-        try {
-          await runSourceCutscene(presentation, 260, { playMusicTheme: presentationMusic });
-        } finally {
-          shell.dataset.presentation = "false";
-          player.setEnabled(true);
-          refreshMusicTheme();
-        }
+        await playGameplayCutscene(260);
       },
       playSourceCutscene: async (cutsceneNumber) => {
-        player.setEnabled(false);
-        if (document.pointerLockElement) await document.exitPointerLock();
-        shell.dataset.presentation = "true";
-        try {
-          await runSourceCutscene(presentation, cutsceneNumber, { playMusicTheme: presentationMusic });
-        } finally {
-          shell.dataset.presentation = "false";
-          player.setEnabled(true);
-          refreshMusicTheme();
-        }
+        await playGameplayCutscene(cutsceneNumber);
       },
       showGrave: async (stringLink) => {
         const graves = await loadBytes("/DATA/GRAVE.DAT");
@@ -926,8 +966,9 @@ async function start(): Promise<void> {
     },
   );
   playerInventoryProvider = () => interaction.inventoryObjects();
-  playerDamageHandler = (amount, poison) => {
-    player.applyTrapDamage(amount, poison);
+  playerDamageHandler = (amount, poison, damageType) => {
+    if (!poison && damageType !== undefined) player.applyCombatDamage(amount, 0, damageType);
+    else player.applyTrapDamage(amount, poison);
     interaction.setPlayerStatus(player.status);
   };
   interaction.setPlayerStatus(player.status);
@@ -1213,7 +1254,10 @@ async function start(): Promise<void> {
     shell.dataset.presentation = "true";
     const silverTreeLevel = interaction.silverTreeDungeonLevel;
     if (silverTreeLevel > 0) {
-      await runSourceCutscene(presentation, 0x102, { playMusicTheme: presentationMusic });
+      await runSourceCutscene(presentation, 0x102, {
+        playMusicTheme: presentationMusic,
+        playSoundEffect: (soundId, velocityOffset) => soundEffects?.play(soundId, velocityOffset),
+      });
       player.resurrectAtSilverTree();
       await changeLevel({ levelIndex: silverTreeLevel - 1, tileX: 32, tileY: 32, heading: 0, dropFromAbove: false });
       const tree = currentRuntime.assets.level.objects.find((object) =>
@@ -1228,7 +1272,10 @@ async function start(): Promise<void> {
       return;
     }
     renderer.setAnimationLoop(null);
-    await runSourceCutscene(presentation, 0x103, { playMusicTheme: presentationMusic });
+    await runSourceCutscene(presentation, 0x103, {
+      playMusicTheme: presentationMusic,
+      playSoundEffect: (soundId, velocityOffset) => soundEffects?.play(soundId, velocityOffset),
+    });
     window.location.search = "";
   };
   const handleVictory = async (): Promise<void> => {

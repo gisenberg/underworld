@@ -184,7 +184,9 @@ export interface MobileObjectState {
   targetY: number;
   swingChargeIndex: number;
   spawnedCritter: boolean;
+  statusFlag0200?: boolean;
   powerful: boolean;
+  statusFlag0800?: boolean;
   talkedTo: boolean;
   lootSpawned?: boolean;
   attitude: number;
@@ -652,7 +654,9 @@ export function parseLevel(
         targetY: (target >> 6) & 0x3f,
         swingChargeIndex: (target >> 12) & 0x0f,
         spawnedCritter: (status & 0x0100) !== 0,
+        statusFlag0200: (status & 0x0200) !== 0,
         powerful: (status & 0x0400) !== 0,
+        statusFlag0800: (status & 0x0800) !== 0,
         talkedTo: (status & 0x2000) !== 0,
         lootSpawned: (status & 0x1000) !== 0,
         attitude: (status >> 14) & 0x03,

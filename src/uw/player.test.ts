@@ -42,6 +42,10 @@ import {
   sourceSilverTreeResurrection,
   sourcePeriodicStatusTick,
   sourcePositiveNutrition,
+  sourceAlcoholConsumption,
+  sourceAlcoholSleepSurfaceDamage,
+  sourceMushroomConsumption,
+  sourcePoisonMushroomStrength,
   sourceTybalManaTransition,
   sourceWaterCurrent,
   sourceWaterDepth,
@@ -535,6 +539,38 @@ describe("UW1 character progression", () => {
     });
   });
 
+  it("matches source alcohol checks, mushroom mana, and mushroom poison escalation", () => {
+    expect(sourceAlcoholConsumption(0, 0, -3, () => 0)).toEqual({
+      intoxication: 3,
+      outcome: "collapse",
+    });
+    expect(sourceAlcoholConsumption(10, 0, -3, () => 0)).toEqual({
+      intoxication: 3,
+      outcome: "shaken",
+    });
+    expect(sourceAlcoholConsumption(63, 60, -8, () => 0.999)).toEqual({
+      intoxication: 63,
+      outcome: "healed",
+    });
+
+    const mushroomRandom = [0, 0.999][Symbol.iterator]();
+    expect(sourceMushroomConsumption(
+      12,
+      3,
+      10,
+      SOURCE_PLAYER_STATUS_TICK_SECONDS,
+      () => mushroomRandom.next().value ?? 0,
+    )).toEqual({
+      mana: 5,
+      hallucinationDuration: SOURCE_PLAYER_STATUS_TICK_SECONDS * 2,
+    });
+    expect(sourceMushroomConsumption(20, 3, 10, 0, () => 0.2)).toEqual({
+      mana: 3,
+      hallucinationDuration: SOURCE_PLAYER_STATUS_TICK_SECONDS,
+    });
+    expect([0, 3, 4, 12, 13, 15].map(sourcePoisonMushroomStrength)).toEqual([4, 4, 6, 14, 13, 15]);
+  });
+
   it("restores source Silver Tree vitality and mana while taking one eighth of experience", () => {
     expect(sourceSilverTreeResurrection(1001, 42, 24)).toEqual({
       experience: 875,
@@ -560,14 +596,14 @@ describe("UW1 character progression", () => {
       intoxication: 20,
       poisonResistance: false,
     }, () => 0)).toEqual({
-      vitality: 18,
+      vitality: 26,
       maximumVitality: 32,
       mana: 16,
       maximumMana: 16,
       poisonStrength: 0,
-      foodLevel: 98,
+      foodLevel: 76,
       fatigue: 0,
-      intoxication: 4,
+      intoxication: 0,
       poisonResistance: false,
       firstHours: 2,
       secondHours: 6,
@@ -588,6 +624,111 @@ describe("UW1 character progression", () => {
       poisonResistance: false,
     }, () => 0);
     expect(poisoned).toMatchObject({ vitality: 0, poisonStrength: 0, totalHours: 2, completed: false });
+
+    expect(sourceBedrollSleep({
+      vitality: 20,
+      maximumVitality: 32,
+      mana: 0,
+      maximumMana: 16,
+      poisonStrength: 0,
+      foodLevel: 0x40,
+      fatigue: 0,
+      intoxication: 40,
+      poisonResistance: false,
+    }, () => 0)).toMatchObject({
+      vitality: 23,
+      mana: 8,
+      foodLevel: 40,
+      intoxication: 8,
+      foodFactor: 0,
+    });
+
+    expect(sourceBedrollSleep({
+      vitality: 20,
+      maximumVitality: 32,
+      mana: 0,
+      maximumMana: 16,
+      poisonStrength: 0,
+      foodLevel: 100,
+      fatigue: 0,
+      intoxication: 0,
+      poisonResistance: false,
+      sleepMethod: 0,
+    }, () => 0)).toMatchObject({ foodFactor: 0, vitality: 23, mana: 8 });
+
+    expect(sourceBedrollSleep({
+      vitality: 20,
+      maximumVitality: 32,
+      mana: 4,
+      maximumMana: 16,
+      poisonStrength: 0,
+      foodLevel: 100,
+      fatigue: 40,
+      intoxication: 20,
+      poisonResistance: false,
+    }, () => 0, () => true)).toMatchObject({
+      vitality: 20,
+      mana: 4,
+      foodLevel: 88,
+      fatigue: 8,
+      intoxication: 4,
+      firstHours: 2,
+      secondHours: 0,
+      totalHours: 2,
+      completed: false,
+      interrupted: true,
+    });
+
+    expect(sourceBedrollSleep({
+      vitality: 20,
+      maximumVitality: 32,
+      mana: 4,
+      maximumMana: 16,
+      poisonStrength: 0,
+      foodLevel: 100,
+      fatigue: 40,
+      intoxication: 20,
+      poisonResistance: false,
+      sleepMethod: -2,
+    }, () => 0, (_hours, vitality) => ({ vitality: vitality - 20, terminal: true }))).toMatchObject({
+      vitality: 0,
+      totalHours: 2,
+      completed: false,
+    });
+  });
+
+  it("matches raw fluid death and poison-typed void damage during alcohol sleep", () => {
+    expect(sourceAlcoholSleepSurfaceDamage(100, false, false, true, false, 0, () => 0)).toEqual({
+      vitality: 88,
+      rawSurfaceDamage: false,
+      voidDamage: 12,
+    });
+    expect(sourceAlcoholSleepSurfaceDamage(100, false, false, true, false, 0, () => 0.999)).toEqual({
+      vitality: 38,
+      rawSurfaceDamage: false,
+      voidDamage: 62,
+    });
+    expect(sourceAlcoholSleepSurfaceDamage(100, false, false, true, false, 0x10, () => 0)).toEqual({
+      vitality: 100,
+      rawSurfaceDamage: false,
+      voidDamage: 0,
+    });
+    let protectedRolls = 0;
+    expect(sourceAlcoholSleepSurfaceDamage(100, false, false, true, true, 0, () => {
+      protectedRolls += 1;
+      return 0;
+    })).toEqual({ vitality: 100, rawSurfaceDamage: false, voidDamage: 0 });
+    expect(protectedRolls).toBe(0);
+    expect(sourceAlcoholSleepSurfaceDamage(100, true, false, true, false, 0, () => 0)).toEqual({
+      vitality: 0,
+      rawSurfaceDamage: true,
+      voidDamage: 12,
+    });
+    expect(sourceAlcoholSleepSurfaceDamage(100, false, true, false, false, 0, () => 0)).toEqual({
+      vitality: 0,
+      rawSurfaceDamage: true,
+      voidDamage: 0,
+    });
   });
 
   it("matches the source-status-tick swimming exhaustion and drowning checks", () => {

@@ -48,6 +48,7 @@ import {
   sourceSweptProjectileCollision,
   sourceCritterAttackTiming,
   sourceCritterCanEnterFluidTile,
+  sourceSleepResetTilePosition,
   sourceCritterToughness,
   sourceBodyPartHit,
   sourceCritterWithdraws,
@@ -57,6 +58,7 @@ import {
   sourceInitialMobileDelay,
   sourcePlayerMissileMaximumDamage,
   sourceCritterGoal6Speed,
+  sourceCritterOutsideTravelRange,
   sourceCritterLootDrops,
   sourceRandomLootQuality,
   sourceSummonedCritterItemId,
@@ -74,6 +76,16 @@ function repeatedTextures(length: number): THREE.Texture[] {
 }
 
 describe("category-specific world objects", () => {
+  it("uses the executable's fixed safe point for each sleep-reset tile shape", () => {
+    expect(sourceSleepResetTilePosition(TileType.Solid)).toBeUndefined();
+    expect(sourceSleepResetTilePosition(TileType.Open)).toEqual({ rawX: 4, rawY: 4 });
+    expect(sourceSleepResetTilePosition(TileType.DiagonalSE)).toEqual({ rawX: 6, rawY: 1 });
+    expect(sourceSleepResetTilePosition(TileType.DiagonalSW)).toEqual({ rawX: 1, rawY: 1 });
+    expect(sourceSleepResetTilePosition(TileType.DiagonalNE)).toEqual({ rawX: 6, rawY: 6 });
+    expect(sourceSleepResetTilePosition(TileType.DiagonalNW)).toEqual({ rawX: 6, rawY: 1 });
+    expect(sourceSleepResetTilePosition(TileType.SlopeN)).toEqual({ rawX: 4, rawY: 4 });
+  });
+
   it("chooses the source collision tangent closest to the incoming motion", () => {
     expect(sourceCollisionTangentYaw(1, 0, 1, 1)).toBe(-Math.PI / 2);
     expect(sourceCollisionTangentYaw(1, 0, -1, 1)).toBe(Math.PI / 2);
@@ -193,6 +205,12 @@ describe("category-specific world objects", () => {
     });
     expect(sourceCritterProjectileAttack(0x14, properties.rangedProjectiles)).toEqual({
       itemId: 0x14,
+      damage: 28,
+      motionType: 24,
+      damageType: 0x0b,
+    });
+    expect(sourceCritterProjectileAttack(0x154, properties.rangedProjectiles)).toEqual({
+      itemId: 0x154,
       damage: 28,
       motionType: 24,
       damageType: 0x0b,
@@ -582,6 +600,104 @@ describe("category-specific world objects", () => {
     }
   });
 
+  it("uses the sleep wake coin flip and moves an eligible hostile beside the player", () => {
+    const level = parseLevel(archive, 0);
+    const template = level.objects.find((object) => object.mobile)!;
+    const secondTemplate = level.objects.find((object) => object.mobile && object !== template)!;
+    const critter = {
+      ...template,
+      itemId: 0x46,
+      tileX: 21,
+      tileY: 5,
+      x: 3,
+      y: 3,
+      z: 0,
+      mobile: {
+        ...template.mobile!,
+        attitude: 0,
+        goal: 1,
+        goalTarget: 0,
+        hitPoints: 10,
+        hunger: 2,
+        active: false,
+        statusFlag0200: false,
+        powerful: false,
+        homeX: 21,
+        homeY: 5,
+      },
+    };
+    const relatedCritter = {
+      ...critter,
+      listIndex: secondTemplate.listIndex,
+      tileX: 30,
+      tileY: 5,
+      mobile: {
+        ...critter.mobile,
+        attitude: 2,
+        hitPoints: 10,
+        homeX: 30,
+        homeY: 5,
+      },
+    };
+    level.objects = [...level.objects.filter((object) => !object.mobile), critter, relatedCritter];
+    level.objectTable[critter.listIndex] = critter;
+    level.objectTable[relatedCritter.listIndex] = relatedCritter;
+    const animations: Array<number[] | undefined> = [];
+    animations[0x24] = [0];
+    const critterTextures = new Map(assets.critterTextures);
+    critterTextures.set(6, {
+      animations,
+      frames: [{
+        texture: new THREE.DataTexture(),
+        width: 16,
+        height: 16,
+        hotspotX: 8,
+        hotspotY: 16,
+      }],
+    });
+    const critterProperties = [...assets.specificObjectProperties!.critters];
+    critterProperties[6] = { ...critterProperties[6]!, travelRange: 15 };
+    relatedCritter.mobile.hitPoints = critterProperties[6]!.vitality;
+    const crossedTiles: Array<[number, number]> = [];
+    const world = new WorldObjects(level, {
+      ...assets,
+      critterTextures,
+      specificObjectProperties: {
+        ...assets.specificObjectProperties!,
+        critters: critterProperties,
+      },
+    }, {
+      damagePlayer: () => undefined,
+      sleepPathTile: (_object, tileX, tileY) => crossedTiles.push([tileX, tileY]),
+    });
+
+    expect(world.awareHostileNear(24.5, 5.5)).toBe(false);
+    expect(world.awakenHostileForSleep(24.5, 5.5, 3, () => 0)).toBe(false);
+    expect(world.awakenHostileForSleep(24.5, 5.5, 3, () => 0.75)).toBe(true);
+    expect(critter.tileX).toBe(23);
+    expect(critter.tileY).toBe(5);
+    expect(critter.mobile.goal).toBe(5);
+    expect(critter.mobile.goalTarget).toBe(1);
+    expect(critter.mobile.hunger).toBe(3);
+    expect(world.awareHostileNear(24.5, 5.5)).toBe(true);
+    expect(crossedTiles).toContainEqual([22, 5]);
+    expect(crossedTiles).toContainEqual([24, 5]);
+
+    world.resetMobileObjectsAfterSleep(() => 0.75);
+    expect(critter.tileX).toBe(23);
+    expect(critter.tileY).toBe(5);
+    expect(critter.heading).toBe(6);
+    expect(critter.mobile.active).toBe(false);
+    expect(critter.mobile.hunger).toBe(0);
+    expect(world.awareHostileNear(24.5, 5.5)).toBe(false);
+    expect(critter.mobile.hitPoints).toBe(Math.floor((10 + critterProperties[6]!.vitality) / 2));
+    expect(relatedCritter.mobile.attitude).toBe(1);
+
+    critter.mobile.spawnedCritter = true;
+    world.resetMobileObjectsAfterSleep(() => 0);
+    expect(world.isRemovedFromWorld(critter)).toBe(true);
+  });
+
   it("creates the player Summon Monster result as a source-allied mobile", () => {
     const world = new WorldObjects(parseLevel(archive, 0), assets);
     const camera = new THREE.PerspectiveCamera();
@@ -628,26 +744,81 @@ describe("category-specific world objects", () => {
 
   it("builds every level-one door and changes collision as a door opens", () => {
     const level = parseLevel(archive, 0);
-    const world = new WorldObjects(level, assets);
+    let playerPosition = { worldX: -1, mapY: -1, height: 0 };
+    const sounds: number[] = [];
+    const world = new WorldObjects(level, assets, {
+      damagePlayer: () => undefined,
+      playerPosition: () => playerPosition,
+      playSoundAt: (sound) => sounds.push(sound),
+    });
     expect(world.doorCount).toBe(33);
 
     const floorHeight = 80 / 32;
     expect(world.canOccupy(22.3, 5.5, floorHeight, 0.2)).toBe(false);
 
+    const door = level.objectTable[1012]!;
+    door.owner = 63;
     const camera = new THREE.PerspectiveCamera(90, 172 / 112, 0.015, 9);
     camera.position.set(21.25, floorHeight + 20 / 32, -5.5);
     camera.rotation.order = "YXZ";
     camera.rotation.set(0, -Math.PI / 2, 0);
-    expect(world.interact(camera)?.listIndex).toBe(1012);
+    expect(world.interact(camera)).toBe(door);
+    expect(world.doorMotionState(door)).toBe("opening");
+    expect(door.owner).toBe(0);
+    expect(world.useObject(door)).toBe(true);
+    expect(world.doorMotionState(door)).toBe("opening");
     for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
+    expect(world.doorMotionState(door)).toBe("settled");
     expect(world.canOccupy(22.5, 5.5, floorHeight, 0.2)).toBe(true);
+
+    expect(world.useObject(door)).toBe(true);
+    for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
+    expect(world.doorMotionState(door)).toBe("settled");
+    expect(world.isDoorOpen(door)).toBe(false);
+    expect(sounds).toEqual([12]);
+    expect(world.useObject(door)).toBe(true);
+    for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
+
+    expect(world.useObject(door)).toBe(true);
+    expect(world.doorMotionState(door)).toBe("closing");
+    for (let frame = 0; frame < 5; frame += 1) world.update(0.05);
+    expect(world.useObject(door)).toBe(true);
+    expect(world.doorMotionState(door)).toBe("opening");
+    for (let frame = 0; frame < 30; frame += 1) world.update(0.05);
+
+    playerPosition = { worldX: 22.3, mapY: 5.5, height: floorHeight };
+    expect(world.useObject(door)).toBe(true);
+    let reversedForPlayer = false;
+    for (let frame = 0; frame < 30; frame += 1) {
+      world.update(0.05);
+      if (world.doorMotionState(door) === "opening") reversedForPlayer = true;
+    }
+    expect(reversedForPlayer).toBe(true);
+    expect(world.doorMotionState(door)).toBe("settled");
+    expect(world.isDoorOpen(door)).toBe(true);
+    expect(sounds).toEqual([12]);
   });
 
   it("lets a source-skilled critter open a closed door while pursuing its goal", () => {
     const level = parseLevel(archive, 0);
     const door = level.objectTable[1012]!;
-    door.specialLink = 0;
     door.owner = 0;
+    const lockIndex = level.freeStaticObjectIndices!.pop()!;
+    const lock: LevelObject = {
+      ...door,
+      listIndex: lockIndex,
+      itemId: 0x10f,
+      flags: 1,
+      tileX: -1,
+      tileY: -1,
+      z: 0,
+      next: 0,
+      specialLink: 0,
+      hidden: true,
+      quantityFlag: false,
+    };
+    level.objectTable[lockIndex] = lock;
+    door.specialLink = lockIndex;
     const template = level.objects.find((object) => object.mobile)!;
     const critter = {
       ...template,
@@ -686,14 +857,19 @@ describe("category-specific world objects", () => {
         hotspotY: 16,
       }],
     });
+    const unlocked: number[] = [];
     const world = new WorldObjects(level, { ...assets, critterTextures }, {
       damagePlayer: () => undefined,
-      random: () => 0.5,
+      objectUnlocked: (object) => unlocked.push(object.listIndex),
+      random: () => 0.50002,
     });
     const root = world.group.children.find((child) => child.userData.object === critter)!;
     const camera = new THREE.PerspectiveCamera();
     camera.position.set(21.5, 3, -5.5);
     for (let frame = 0; frame < 120; frame += 1) world.update(0.05, camera);
+    expect(unlocked).toEqual([door.listIndex]);
+    expect(level.objectTable[lockIndex]).toBeUndefined();
+    expect(door.specialLink).toBe(0);
     expect(world.isDoorOpen(door)).toBe(true);
     expect(root.position.x).toBeGreaterThan(22.5);
   });
@@ -704,11 +880,33 @@ describe("category-specific world objects", () => {
       object.itemId >= 0x140 && object.itemId <= 0x147 && (object.owner & 1) === 0
     ))!;
     const weaponDamage: number[] = [];
+    const brokenDoors: number[] = [];
     const world = new WorldObjects(level, assets, {
       damagePlayer: () => undefined,
       damagePlayerWeapon: (damage) => weaponDamage.push(damage),
+      objectBroken: (object) => brokenDoors.push(object.listIndex),
       random: () => 0,
     });
+    const addLock = (): LevelObject => {
+      const listIndex = level.freeStaticObjectIndices!.pop()!;
+      const lock: LevelObject = {
+        ...door,
+        listIndex,
+        itemId: 0x10f,
+        flags: 1,
+        tileX: -1,
+        tileY: -1,
+        next: 0,
+        specialLink: 0,
+        hidden: true,
+        quantityFlag: false,
+      };
+      level.objectTable[listIndex] = lock;
+      level.objects.push(lock);
+      door.specialLink = listIndex;
+      return lock;
+    };
+    const closedDoorLock = addLock();
     door.flags = 1;
     world.attackObject(door, 0, 100, 4, true, 0, () => 0);
     expect(weaponDamage).toEqual([2]);
@@ -726,6 +924,19 @@ describe("category-specific world objects", () => {
     expect(result).toEqual({ hit: true, killed: true, remainingVitality: 0 });
     expect(door.itemId).toBeGreaterThanOrEqual(0x148);
     expect(world.isDoorOpen(door)).toBe(true);
+    expect(level.objectTable[closedDoorLock.listIndex]).toBeUndefined();
+    expect(door.specialLink).toBe(0);
+
+    const openItemId = door.itemId;
+    const openQualityClass = assets.objectProperties![openItemId]!.qualityClass;
+    const openDoorLock = addLock();
+    const openResult = world.attackObject(door, 1 << openQualityClass);
+    expect(openResult).toEqual({ hit: true, killed: true, remainingVitality: 0 });
+    expect(door.itemId).toBe(openItemId);
+    expect(world.isDoorOpen(door)).toBe(true);
+    expect(level.objectTable[openDoorLock.listIndex]).toBeUndefined();
+    expect(door.specialLink).toBe(0);
+    expect(brokenDoors).toEqual([door.listIndex, door.listIndex]);
   });
 
   it("removes carried objects and drops them into the current level", () => {
@@ -875,6 +1086,58 @@ describe("category-specific world objects", () => {
     expect(created).toMatchObject(sourcePlacement);
     expect(tile.objectList).toBe(created?.listIndex);
     expect(created?.next).toBe(previousHead);
+  });
+
+  it("copies and detaches the source template's first linked record", () => {
+    const level = parseLevel(archive, 0);
+    const tileIndex = level.tiles.findIndex((tile) => tile.type === TileType.Open);
+    const tileX = tileIndex % 64;
+    const tileY = Math.floor(tileIndex / 64);
+    const linkedTemplate = level.objects.find((object) => object.listIndex >= 0x100)!;
+    linkedTemplate.next = 731;
+    linkedTemplate.specialLink = 912;
+    linkedTemplate.quantityFlag = false;
+    const world = new WorldObjects(level, assets);
+    const created = world.createObject({
+      ...level.objects[0]!,
+      itemId: 0xb0,
+      x: 3,
+      y: 3,
+      z: level.tiles[tileIndex]!.floorHeight,
+      quantityFlag: false,
+      specialLink: linkedTemplate.listIndex,
+      sourceSpell: {
+        encodedLink: linkedTemplate.listIndex,
+        flags: 3,
+        linkedObjectIndex: linkedTemplate.listIndex,
+      },
+      sourceDamageTrap: {
+        damage: 7,
+        poison: true,
+        linkedObjectIndex: linkedTemplate.listIndex,
+      },
+    }, tileX, tileY)!;
+    const linkedCopy = level.objectTable[created.specialLink]!;
+
+    expect(created.specialLink).not.toBe(linkedTemplate.listIndex);
+    expect(linkedCopy).toMatchObject({
+      itemId: linkedTemplate.itemId,
+      next: 0,
+      specialLink: 0,
+      quantityFlag: false,
+    });
+    expect(linkedCopy).not.toBe(linkedTemplate);
+    expect(level.objects).not.toContain(linkedCopy);
+    expect(created.sourceSpell).toEqual({
+      encodedLink: linkedTemplate.listIndex,
+      flags: 3,
+      linkedObjectIndex: linkedCopy.listIndex,
+    });
+    expect(created.sourceDamageTrap).toEqual({
+      damage: 7,
+      poison: true,
+      linkedObjectIndex: linkedCopy.listIndex,
+    });
   });
 
   it("uses the source bridge footprint and top as a walkable surface", () => {
@@ -1318,6 +1581,35 @@ describe("category-specific world objects", () => {
     expect(tile.objectList).toBe(projectile.listIndex);
   });
 
+  it("settles every non-critter mobile onto its floor during the sleep reset", () => {
+    const level = parseLevel(archive, 0);
+    const tileIndex = level.tiles.findIndex((tile) => tile.type === TileType.Open && tile.objectList === 0);
+    const tile = level.tiles[tileIndex]!;
+    const tileX = tileIndex % 64;
+    const tileY = Math.floor(tileIndex / 64);
+    const floor = floorHeightAt(tile, 0.5, 0.5) / 32;
+    const object = {
+      ...level.objects[0]!,
+      listIndex: -95,
+      itemId: 0xb0,
+      doorDirection: false,
+      specialLink: 0,
+      quantityFlag: false,
+      hidden: false,
+    };
+    const world = new WorldObjects(level, assets, { damagePlayer: () => undefined });
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(tileX + 0.5, floor + 0.8, -(tileY + 0.5));
+    camera.lookAt(tileX + 1.5, floor + 0.8, -(tileY + 0.5));
+    expect(world.launchThrownObject(camera, object, 1)).toBe(true);
+    expect(world.projectileCount).toBe(1);
+    world.resetMobileObjectsAfterSleep(() => 0);
+    expect(world.projectileCount).toBe(0);
+    expect(world.isRemovedFromWorld(object)).toBe(false);
+    expect(level.objectTable[object.listIndex]).toBe(object);
+    expect(object.z).toBe(tile.floorHeight);
+  });
+
   it("sinks an ordinary object dropped directly into source water", () => {
     const level = parseLevel(archive, 0);
     const tileIndex = level.tiles.findIndex((tile) => tile.type === TileType.Open);
@@ -1685,8 +1977,8 @@ describe("category-specific world objects", () => {
     petrified.critter.mobile.goalTarget = 1;
     for (let frame = 0; frame < 40; frame += 1) petrified.world.update(0.05, camera);
     expect(petrified.critter.mobile.projectileSpeed).toBe(7);
-    expect(petrified.critter.mobile.goal).toBe(2);
-    expect(petrified.critter.mobile.goalTarget).toBe(0);
+    expect(petrified.critter.mobile.goal).toBe(15);
+    expect(petrified.critter.mobile.goalTarget).toBe(1);
 
     const voidCreature = makeWorld(11, 30, 30);
     for (let frame = 0; frame < 5; frame += 1) voidCreature.world.update(0.05, camera);
@@ -1698,7 +1990,7 @@ describe("category-specific world objects", () => {
 
     const arrived = makeWorld(1, 30, 30);
     for (let frame = 0; frame < 20; frame += 1) arrived.world.update(0.05, camera);
-    expect(arrived.critter.mobile.goal).toBe(8);
+    expect(arrived.critter.mobile.goal).toBe(1);
     expect(arrived.critter.mobile.goalTarget).toBe(0);
 
     const stationed = makeWorld(12, 30, 30);
@@ -1715,7 +2007,46 @@ describe("category-specific world objects", () => {
     expect(rangedHold.critter.mobile.projectileSpeed).toBe(4);
   });
 
+  it("uses the goal-8 integer tile-square travel boundary", () => {
+    expect(sourceCritterOutsideTravelRange(30, 30, 33, 34, 5)).toBe(false);
+    expect(sourceCritterOutsideTravelRange(30, 30, 34, 34, 5)).toBe(true);
+    expect(sourceCritterOutsideTravelRange(30, 30, 30, 30, 0)).toBe(false);
+  });
+
   it("moves fine-heading projectiles along the source heading-zero positive-Y axis", () => {
+    const level = parseLevel(archive, 0);
+    for (const tile of level.tiles) {
+      tile.type = TileType.Open;
+      tile.floorHeight = 0;
+    }
+    level.objects = [];
+    const sounds: number[] = [];
+    const world = new WorldObjects(level, assets, {
+      damagePlayer: () => undefined,
+      playSoundAt: (soundId) => { sounds.push(soundId); },
+    });
+    const projectile = world.launchProjectile({
+      itemId: 0x11,
+      tileX: 30,
+      tileY: 30,
+      offsetX: 3,
+      offsetY: 3,
+      height: 0,
+      heading: 0,
+      force: 0,
+      sourceMotionType: 24,
+    })!;
+    const root = world.group.children.find((child) => child.userData.object === projectile)!;
+    const initialX = root.position.x;
+    const initialMapY = -root.position.z;
+    world.update(0.05);
+    expect(root.position.x).toBeCloseTo(initialX);
+    expect(-root.position.z - initialMapY).toBeCloseTo(sourceProjectileSpeedTilesPerSecond(24) * 0.05);
+    expect(projectile.x).toBe(3);
+    expect(sounds).toEqual([10]);
+  });
+
+  it("launches arrow traps with the source motion byte and positive packed pitch", () => {
     const level = parseLevel(archive, 0);
     for (const tile of level.tiles) {
       tile.type = TileType.Open;
@@ -1730,15 +2061,23 @@ describe("category-specific world objects", () => {
       offsetX: 3,
       offsetY: 3,
       height: 0,
-      heading: 0,
+      heading: 1 / 16,
       force: 0,
+      sourceMotionType: 0x14,
+      sourcePitch: 2,
     })!;
     const root = world.group.children.find((child) => child.userData.object === projectile)!;
-    const initialX = root.position.x;
-    const initialMapY = -root.position.z;
+    const initial = root.position.clone();
+    expect(initial.x).toBeCloseTo(30 + 3 / 8 + 15 / 256);
+    expect(-initial.z).toBeCloseTo(30 + 3 / 8 + 15 / 256);
     world.update(0.05);
-    expect(root.position.x).toBeCloseTo(initialX);
-    expect(-root.position.z).toBeGreaterThan(initialMapY);
+    const speed = sourceProjectileSpeedTilesPerSecond(0x14);
+
+    expect(root.position.y - initial.y).toBeCloseTo(0.5 * 0.05);
+    expect(new THREE.Vector2(
+      root.position.x - initial.x,
+      root.position.z - initial.z,
+    ).length()).toBeCloseTo(speed * 0.05);
   });
 
   it("halts a moving missile on ordinary COMOBJ collision volumes", () => {

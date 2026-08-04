@@ -19,11 +19,14 @@ import {
   sourceLockpickAttempt,
   sourceRotwormStewIngredients,
   sourceReadableCutsceneNumber,
+  sourceObjectCutsceneNumber,
   sourceExplicitKeyAction,
   isSourceSpikedDoor,
   sourceGlowingRockRecipient,
   sourceObjectAllowsUseSpell,
   sourceHeadFoodEffect,
+  sourceFoodTasteStringIndex,
+  sourceHeldFoodStackAllowed,
   sourceInventorySlotCommand,
   sourceEquippedSlotTogglesWeapon,
   sourceRangedReleaseSound,
@@ -46,6 +49,8 @@ import {
   sourceIncenseVision,
   sourceRockHammerFragment,
   sourceDirectionStringOffset,
+  sourceWardDamage,
+  configureSourceWardGraph,
   sourceDiceRoll,
   sourceObjectSpellDefinition,
   sourceMagicObjectCastTiming,
@@ -55,6 +60,7 @@ import {
   sourceSpellStabilityStringIndex,
   sourceSilverSeedTerrain,
   sourceShrineSkillIncrease,
+  sourceShrineGroupSkillCandidate,
   sourceUw1DreamStage,
   sourceUw1FatalNpcResult,
   sourceUw1TalismanSacrifice,
@@ -202,25 +208,35 @@ describe("UW1 source object-use rules", () => {
     expect(sourceDeepWaterPutsAwayWeapon(0x60, 0x64)).toBe(false);
   });
 
-  it("uses the native two-stage lockpick and break checks", () => {
-    expect(sourceLockpickAttempt(30, 10, 1, () => 0)).toBe("success");
-    expect(sourceLockpickAttempt(0, 10, 5, () => 0.7)).toBe("failure");
-    const breaks = [0, 0];
-    expect(sourceLockpickAttempt(0, 10, 5, () => breaks.shift() ?? 0)).toBe("break");
-    const survives = [0, 0.999];
-    expect(sourceLockpickAttempt(0, 30, 5, () => survives.shift() ?? 0)).toBe("failure");
-    expect(sourceLockpickAttempt(100, 30, 0x0e, () => 0.999)).toBe("failure");
+  it("uses the native single lockpick roll and exact impossible-height branches", () => {
+    expect(sourceLockpickAttempt(30, 1, () => 0)).toBe("success");
+    expect(sourceLockpickAttempt(0, 5, () => 0.7)).toBe("failure");
+    let skippedRolls = 0;
+    expect(sourceLockpickAttempt(30, 0x0e, () => { skippedRolls += 1; return 0; })).toBe("failure");
+    let heightFourteenRolls = 0;
+    expect(sourceLockpickAttempt(31, 0x0e, () => {
+      heightFourteenRolls += 1;
+      return 0.999;
+    })).toBe("success");
+    expect(sourceLockpickAttempt(100, 0x0f, () => { skippedRolls += 1; return 0; })).toBe("failure");
+    expect(skippedRolls).toBe(0);
+    expect(heightFourteenRolls).toBe(1);
   });
 
-  it("uses explicit keys to toggle matching doors and any non-door lock", () => {
+  it("uses explicit keys to toggle matching door and container locks", () => {
     const lock = { flags: 1, specialLink: 7 } as LevelObject;
-    expect(sourceExplicitKeyAction(7, lock, true, false)).toBe("unlock-open");
+    expect(sourceExplicitKeyAction(7, lock, true, false)).toBe("unlock");
     expect(sourceExplicitKeyAction(8, lock, true, false)).toBe("wrong-key");
-    expect(sourceExplicitKeyAction(8, lock, false, false)).toBe("unlock");
+    expect(sourceExplicitKeyAction(8, lock, false, false)).toBe("wrong-key");
+    expect(sourceExplicitKeyAction(7, lock, false, false)).toBe("unlock");
     lock.flags = 0;
     expect(sourceExplicitKeyAction(7, lock, true, false)).toBe("lock");
     expect(sourceExplicitKeyAction(7, lock, true, true)).toBe("already-open");
+    lock.flags = 1;
+    expect(sourceExplicitKeyAction(7, lock, true, true)).toBe("unlock");
+    expect(sourceExplicitKeyAction(8, lock, true, true)).toBe("wrong-key");
     expect(sourceExplicitKeyAction(7, undefined, false, false)).toBe("no-lock");
+    expect(sourceExplicitKeyAction(7, undefined, true, true)).toBe("no-lock");
   });
 
   it("recognizes the source owner-bit marker on spiked doors", () => {
@@ -252,6 +268,12 @@ describe("UW1 source object-use rules", () => {
     expect(sourceHeadFoodEffect(0x11b)).toEqual({ nutrition: 64, stringIndex: 235 });
     expect(sourceHeadFoodEffect(0x125)).toEqual({ nutrition: 0, stringIndex: 229 });
     expect(sourceHeadFoodEffect(0x120)).toBeUndefined();
+    expect(sourceFoodTasteStringIndex(0, () => 0)).toBe(0xac);
+    expect(sourceFoodTasteStringIndex(0, () => 0.999)).toBe(0xad);
+    expect(sourceFoodTasteStringIndex(63, () => 0)).toBe(0xaf);
+    expect(sourceFoodTasteStringIndex(63, () => 0.999)).toBe(0xb0);
+    expect(sourceHeldFoodStackAllowed(1)).toBe(true);
+    expect(sourceHeldFoodStackAllowed(2)).toBe(false);
   });
 
   it("dispatches native inventory clicks separately from drag pickup", () => {
@@ -423,6 +445,21 @@ describe("UW1 source object-use rules", () => {
     expect(sourceReadableCutsceneNumber(chasmMap)).toBe(0o410);
     chasmMap.enchanted = true;
     expect(sourceReadableCutsceneNumber(chasmMap)).toBeUndefined();
+  });
+
+  it("passes source class-E object spells directly to their cutscene number", () => {
+    expect(sourceObjectCutsceneNumber({
+      kind: "special",
+      major: 14,
+      minor: 3,
+      name: "Object spell 14:3",
+    })).toBe(3);
+    expect(sourceObjectCutsceneNumber({
+      kind: "special",
+      major: 13,
+      minor: 3,
+      name: "Object spell 13:3",
+    })).toBeUndefined();
   });
 
   it("spills world-container contents and executes embedded use triggers without an open event", () => {
@@ -721,8 +758,9 @@ describe("UW1 source object-use rules", () => {
     expect(sourceUw1DreamStage(1, 1, 1, false, () => 0.5)).toBe(1);
     expect(sourceUw1DreamStage(5, 0, 1, false, () => 0.5)).toBe(2);
     expect(sourceUw1DreamStage(9, 0, 1, false, () => 0.5)).toBe(3);
-    expect(sourceUw1DreamStage(0, 0, 0, false, () => 0)).toBe(4);
-    expect(sourceUw1DreamStage(1 << 4, 0, 0, false, () => 0)).toBeUndefined();
+    expect(sourceUw1DreamStage(0, 0, 0, false, () => 0)).toBe(0);
+    expect(sourceUw1DreamStage(1, 0, 0, false, () => 0)).toBe(4);
+    expect(sourceUw1DreamStage(1 | (1 << 4), 0, 0, false, () => 0)).toBeUndefined();
     expect(sourceUw1DreamStage(0, 0, 0, true, () => 0.5)).toBeUndefined();
   });
 
@@ -742,13 +780,63 @@ describe("UW1 source object-use rules", () => {
     expect(sourceDirectionStringOffset(10, 10, 5, 10)).toBe(6);
     expect(sourceDirectionStringOffset(10, 10, 5, 5)).toBe(5);
     expect(sourceDirectionStringOffset(10, 10, 5, 15)).toBe(7);
+    expect(sourceWardDamage(0, () => 0.999)).toBe(3);
+    expect(sourceWardDamage(10, () => 0)).toBe(3);
+    expect(sourceWardDamage(10, () => 0.999)).toBe(12);
+  });
+
+  it("builds the executable's linked move-trigger and ward-trap records", () => {
+    const ward = { listIndex: 500 } as LevelObject;
+    const trap = { listIndex: 501 } as LevelObject;
+    configureSourceWardGraph(ward, trap, 22, 33);
+    expect(ward).toMatchObject({
+      itemId: 0x1a0,
+      flags: 0,
+      enchanted: true,
+      doorDirection: true,
+      quantityFlag: true,
+      hidden: true,
+      x: 3,
+      y: 3,
+      heading: 0,
+      quality: 22,
+      owner: 33,
+      specialLink: 501,
+    });
+    expect(trap).toMatchObject({
+      itemId: 0x189,
+      flags: 1,
+      enchanted: false,
+      doorDirection: true,
+      quantityFlag: true,
+      hidden: true,
+      x: 3,
+      y: 3,
+      heading: 0,
+      quality: 0x3f,
+      owner: 0,
+      specialLink: 0,
+    });
   });
 
   it("uses source shrine caps and the intelligence-skill opening bonus", () => {
-    expect(sourceShrineSkillIncrease(0, 10, 20, 16, 12)).toEqual({ value: 11, improved: true });
+    expect(sourceShrineSkillIncrease(0, 10, 20, 16, 12, () => 0)).toEqual({ value: 12, improved: true });
+    expect(sourceShrineSkillIncrease(0, 10, 20, 16, 12, () => 0.999)).toEqual({ value: 11, improved: true });
     expect(sourceShrineSkillIncrease(0, 30, 20, 16, 12)).toEqual({ value: 30, improved: false });
-    expect(sourceShrineSkillIncrease(7, 0, 20, 16, 12, () => 0)).toEqual({ value: 2, improved: true });
-    expect(sourceShrineSkillIncrease(7, 0, 20, 16, 12, () => 0.999)).toEqual({ value: 1, improved: true });
+    expect(sourceShrineSkillIncrease(7, 0, 20, 16, 12, () => 0)).toEqual({ value: 3, improved: true });
+    expect(sourceShrineSkillIncrease(7, 0, 20, 16, 12, () => 0.999)).toEqual({ value: 3, improved: true });
+    expect(sourceShrineSkillIncrease(7, 5, 20, 16, 12, () => 0)).toEqual({ value: 7, improved: true });
+    expect(sourceShrineSkillIncrease(7, 5, 20, 16, 12, () => 0.999)).toEqual({ value: 6, improved: true });
     expect(sourceShrineSkillIncrease(10, 30, 20, 16, 12)).toEqual({ value: 30, improved: false });
+
+    expect(sourceShrineGroupSkillCandidate(0, 7, 8, () => 0.999)).toBe(6);
+    expect(sourceShrineGroupSkillCandidate(7, 3, 7, () => 2 / 0x8000)).toBe(7);
+    const magicRandom = [0, 0.999][Symbol.iterator]();
+    expect(sourceShrineGroupSkillCandidate(
+      7,
+      3,
+      7,
+      () => magicRandom.next().value ?? 0,
+    )).toBe(9);
   });
 });

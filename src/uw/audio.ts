@@ -65,6 +65,10 @@ export class SourceAudio {
   private context: AudioContext | undefined;
   private voice: AudioBufferSourceNode | undefined;
 
+  get voicePlaying(): boolean {
+    return this.voice !== undefined;
+  }
+
   enable(): void {
     this.context ??= new AudioContext();
     void this.context.resume();

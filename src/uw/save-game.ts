@@ -464,15 +464,15 @@ function encodeUw1MobileObject(
     offset + 0x0b,
     mobile.goal & 0x0f | (mobile.goalTarget & 0xff) << 4 | (mobile.animationFrame ?? 0) << 12,
   );
-  const oldStatus = preserveUnusedBits ? readUint16(bytes, offset + 0x0d) : 0;
   writeUint16(
     bytes,
     offset + 0x0d,
-    oldStatus & 0x0a00
-      | mobile.level & 0x0f
+    mobile.level & 0x0f
       | (mobile.targetZHeight & 0x0f) << 4
       | (mobile.spawnedCritter ? 0x0100 : 0)
+      | (mobile.statusFlag0200 ? 0x0200 : 0)
       | (mobile.powerful ? 0x0400 : 0)
+      | (mobile.statusFlag0800 ? 0x0800 : 0)
       | (mobile.lootSpawned ? 0x1000 : 0)
       | (mobile.talkedTo ? 0x2000 : 0)
       | (mobile.attitude & 3) << 14,

@@ -70,7 +70,58 @@ export interface VictoryStats {
 
 export interface PresentationCallbacks {
   playMusicTheme?(theme: number): void;
+  playSoundEffect?(soundId: number, velocityOffset?: number): void;
   random?(): number;
+}
+
+export interface SourceCutsceneCommandEffect {
+  cancelable?: boolean;
+  clearSubtitle?: boolean;
+  pauseSeconds?: number;
+  repeatCount?: number;
+  soundEffect?: { soundId: number; velocityOffset: number };
+  waitForVoice?: boolean;
+}
+
+export interface SourceCutsceneRepeatState {
+  endFrame: number;
+  frame: number;
+  remaining: number;
+}
+
+export function advanceSourceCutsceneRepeat(
+  state: SourceCutsceneRepeatState,
+): { frame: number; next?: SourceCutsceneRepeatState } {
+  const frame = state.frame;
+  const nextFrame = frame + 1;
+  if (nextFrame <= state.endFrame) {
+    return { frame, next: { ...state, frame: nextFrame } };
+  }
+  const remaining = state.remaining - 1;
+  return remaining > 0
+    ? { frame, next: { ...state, frame: 0, remaining } }
+    : { frame };
+}
+
+export function sourceCutsceneCommandEffect(
+  command: CutsceneCommand,
+  digitalAudio = true,
+): SourceCutsceneCommandEffect {
+  const [first = 0, second = 0] = command.parameters;
+  if (command.functionNumber === 1) return { clearSubtitle: true };
+  if (command.functionNumber === 3) return { pauseSeconds: first / 2 };
+  if (command.functionNumber === 7) return { repeatCount: first };
+  if (command.functionNumber === 12) return { cancelable: (first & 1) !== 0 };
+  if (command.functionNumber === 14) {
+    return {
+      pauseSeconds: digitalAudio ? second : first,
+      waitForVoice: digitalAudio,
+    };
+  }
+  if (command.functionNumber === 15) {
+    return { soundEffect: { soundId: 17, velocityOffset: 0x40 } };
+  }
+  return {};
 }
 
 async function loadBytes(path: string): Promise<Uint8Array> {
@@ -284,6 +335,9 @@ class PresentationController {
   private introductionBrightness = 0;
   private introductionFade: { from: number; to: number; elapsed: number; duration: number } | undefined;
   private introductionPause = 0;
+  private introductionWaitForVoice = false;
+  private introductionCancelable = true;
+  private introductionRepeat: SourceCutsceneRepeatState | undefined;
   private readonly introductionCommandLog: string[] = [];
   private characterStage = 0;
   private skillPage = 0;
@@ -712,6 +766,9 @@ class PresentationController {
     this.introductionBrightness = 0;
     this.introductionFade = { from: 0, to: 1, elapsed: 0, duration: 1 };
     this.introductionPause = 0;
+    this.introductionWaitForVoice = false;
+    this.introductionCancelable = true;
+    this.introductionRepeat = undefined;
     this.cutsceneEnding = false;
     this.introductionCommandLog.length = 0;
     this.executeIntroductionFrame(0);
@@ -734,9 +791,22 @@ class PresentationController {
     this.introductionCommandLog.push(`${this.introductionSegment}:${command.frame}:${command.functionNumber}`);
     if (this.introductionCommandLog.length > 24) this.introductionCommandLog.shift();
     const [first = 0, second = 0, third = 999] = command.parameters;
-    if (command.functionNumber === 3) {
-      this.introductionPause += first / 2;
-    } else if (command.functionNumber === 8) {
+    const effect = sourceCutsceneCommandEffect(command);
+    if (effect.clearSubtitle) this.introductionSubtitle = "";
+    if (effect.pauseSeconds !== undefined) this.introductionPause += effect.pauseSeconds;
+    if (effect.waitForVoice) this.introductionWaitForVoice = true;
+    if (effect.cancelable !== undefined) this.introductionCancelable = effect.cancelable;
+    if (effect.repeatCount !== undefined && effect.repeatCount > 0) {
+      this.introductionRepeat = {
+        endFrame: command.frame,
+        frame: 0,
+        remaining: effect.repeatCount,
+      };
+    }
+    if (effect.soundEffect) {
+      this.callbacks.playSoundEffect?.(effect.soundEffect.soundId, effect.soundEffect.velocityOffset);
+    }
+    if (command.functionNumber === 8) {
       if (first === 996) return;
       this.currentCutsceneFileNumber = first;
       this.introductionExtension = second;
@@ -768,6 +838,16 @@ class PresentationController {
     }
   }
 
+  private displayIntroductionAnimationFrame(frame: number): void {
+    const decoded = this.currentIntroductionAnimation().frame(
+      frame % this.currentIntroductionAnimation().frameCount,
+    );
+    this.introductionPixels = TRANSPARENT_CUTSCENES.has(this.currentCutsceneFileNumber)
+      ? compositeCutsceneFrame(this.introductionPixels, decoded.pixels)
+      : new Uint8Array(decoded.pixels);
+    this.introductionPalette = new Uint8Array(decoded.palette);
+  }
+
   private executeIntroductionFrame(frame: number): void {
     const segment = this.introductionSegments[this.introductionSegment];
     if (!segment) {
@@ -779,13 +859,20 @@ class PresentationController {
         this.executeIntroductionCommand(command);
       }
     }
-    const animation = this.currentIntroductionAnimation();
-    const decoded = animation.frame(this.introductionAnimationFrame % animation.frameCount);
-    this.introductionPixels = TRANSPARENT_CUTSCENES.has(this.currentCutsceneFileNumber)
-      ? compositeCutsceneFrame(this.introductionPixels, decoded.pixels)
-      : new Uint8Array(decoded.pixels);
-    this.introductionPalette = new Uint8Array(decoded.palette);
+    this.displayIntroductionAnimationFrame(this.introductionAnimationFrame);
     this.introductionAnimationFrame += 1;
+  }
+
+  private advanceIntroductionRepeat(): boolean {
+    const repeat = this.introductionRepeat;
+    if (!repeat) return false;
+    const step = advanceSourceCutsceneRepeat(repeat);
+    this.displayIntroductionAnimationFrame(step.frame);
+    this.introductionRepeat = step.next;
+    if (!step.next) {
+      this.introductionAnimationFrame = repeat.endFrame + 1;
+    }
+    return true;
   }
 
   private advanceIntroductionSegment(): void {
@@ -800,7 +887,7 @@ class PresentationController {
       }
     }
     if (boundary.functionNumber === 6) {
-      if (this.introductionPause > 0) this.cutsceneEnding = true;
+      if (this.introductionPause > 0 || this.introductionWaitForVoice) this.cutsceneEnding = true;
       else this.endCutscene();
       return;
     }
@@ -936,7 +1023,13 @@ class PresentationController {
         this.introductionBrightness = this.introductionFade.from + (this.introductionFade.to - this.introductionFade.from) * amount;
         if (amount >= 1) this.introductionFade = undefined;
       }
-      if (this.introductionPause > 0) {
+      if (this.introductionWaitForVoice && !this.sourceAudio.voicePlaying) {
+        this.introductionWaitForVoice = false;
+      }
+      if (this.introductionWaitForVoice) {
+        // The DOS digital-audio path waits for the active VOC before applying
+        // command 14's second, post-voice delay argument.
+      } else if (this.introductionPause > 0) {
         this.introductionPause = Math.max(0, this.introductionPause - delta);
         if (this.introductionPause === 0 && this.cutsceneEnding) {
           this.endCutscene();
@@ -952,6 +1045,7 @@ class PresentationController {
           !this.cutsceneEnding
         ) {
           this.introductionElapsed -= frameSeconds;
+          if (this.advanceIntroductionRepeat()) continue;
           const segment = this.introductionSegments[this.introductionSegment];
           if (!segment) break;
           const frameCount = segment.at(-1)!.frame;
@@ -1004,8 +1098,9 @@ class PresentationController {
       return;
     }
     if (this.screen === "acknowledgements" || this.screen === "introduction") {
-      if (this.screen === "introduction") this.endCutscene();
-      else this.showMenu();
+      if (this.screen === "introduction") {
+        if (this.introductionCancelable) this.endCutscene();
+      } else this.showMenu();
       return;
     }
     const { x, y } = this.point(event);
@@ -1083,8 +1178,9 @@ class PresentationController {
     }
     if (this.screen === "acknowledgements" || this.screen === "introduction") {
       if (["Escape", "Enter", " "].includes(event.key)) {
-        if (this.screen === "introduction") this.endCutscene();
-        else this.showMenu();
+        if (this.screen === "introduction") {
+          if (this.introductionCancelable) this.endCutscene();
+        } else this.showMenu();
       }
       return;
     }
@@ -1218,6 +1314,10 @@ export function sourceCutsceneAnimationFiles(
   const animationFiles = new Set<string>();
   let inferredFileNumber = cutsceneNumber;
   let inferredExtension = 1;
+  const firstCommand = segments[0]?.[0];
+  if (!firstCommand || firstCommand.functionNumber !== 8 || firstCommand.frame !== 0) {
+    animationFiles.add(`${cutsceneNumber}:1`);
+  }
   for (const segment of segments) {
     let fileChangedAtBoundary = false;
     const boundaryFrame = segment.at(-1)?.frame;

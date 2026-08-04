@@ -45,6 +45,7 @@ const LOCK = 0x10f;
 
 export interface ActivationWorld {
   isDoorOpen(object: LevelObject): boolean | undefined;
+  doorMotionState?(object: LevelObject): "opening" | "closing" | "settled" | undefined;
   setDoorOpen(object: LevelObject, open: boolean): boolean;
   doorAtTile(tileX: number, tileY: number): LevelObject | undefined;
   refreshObject(object: LevelObject): void;
@@ -69,7 +70,7 @@ export interface ActivationCallbacks {
   teleport(destination: TeleportDestination): void;
   inventory?(): readonly LevelObject[];
   terrainChanged?(): void;
-  damagePlayer?(amount: number, poison: boolean): void;
+  damagePlayer?(amount: number, poison: boolean, damageType?: number): void;
   launchProjectile?(event: ProjectileTrapEvent): void;
   castSpell?(major: number, minor: number, trap: LevelObject): void;
   doTrap?(action: number, owner: number, trap: LevelObject): void;
@@ -78,6 +79,7 @@ export interface ActivationCallbacks {
   endGame?(): void;
   talkToIdentity?(whoAmI: number): void;
   talkToObject?(listIndex: number, whoAmI: number): void;
+  playCutscene?(cutsceneNumber: number): void;
   quake?(shake: boolean, bounceIntensity?: number): void;
   playSound?(soundId: number, source?: LevelObject): void;
   random?(): number;
@@ -96,6 +98,8 @@ export interface ProjectileTrapEvent {
   height: number;
   heading: number;
   force: number;
+  sourceMotionType?: number;
+  sourcePitch?: number;
 }
 
 export interface ActivationState {
@@ -182,14 +186,18 @@ export class ActivationSystem {
     return true;
   }
 
-  runNearbyCreateObjectTraps(worldX: number, mapY: number): number {
+  runCreateObjectTraps(worldX: number, mapY: number, duringSleep = false): number {
     let created = 0;
     for (const trap of [...this.level.objects]) {
       if (trap.itemId !== CREATE_OBJECT_TRAP || trap.flags !== 0 || trap.tileX < 0 || trap.tileY < 0) continue;
-      if (Math.abs(trap.tileX - worldX) > 8 || Math.abs(trap.tileY - mapY) > 8) continue;
       const template = this.objectAt(trap.specialLink);
       if (!template?.mobile) continue;
       template.mobile.spawnedCritter = true;
+      if (
+        !duringSleep &&
+        Math.abs(trap.tileX - Math.floor(worldX)) < 8 &&
+        Math.abs(trap.tileY - Math.floor(mapY)) < 8
+      ) continue;
       if (this.activateCreateObjectTrap(trap, {
         source: trap,
         origin: trap,
@@ -215,8 +223,7 @@ export class ActivationSystem {
   unlockWithSpell(object: LevelObject): boolean {
     const lock = this.lockForObject(object);
     if (!lock || (lock.flags & 1) === 0) return false;
-    lock.flags &= ~1;
-    this.notify("unlock", object);
+    this.completeUnlock(object, lock);
     return true;
   }
 
@@ -400,46 +407,36 @@ export class ActivationSystem {
   private useDoor(
     door: LevelObject,
     heldObject: LevelObject | undefined,
-    inventory: readonly LevelObject[],
+    _inventory: readonly LevelObject[],
   ): boolean {
-    if ((door.owner & 1) !== 0) {
-      this.callbacks.showMessage(this.strings.get(1, 0x83));
-      return true;
-    }
     const lock = this.lockForObject(door);
     const locked = lock ? (lock.flags & 1) !== 0 : false;
     if (heldObject && isKey(heldObject)) {
-      this.callbacks.playSound?.(19, door);
       if (!lock) {
         this.callbacks.showMessage(this.strings.get(1, 3));
-      } else if ((lock.specialLink & 0x3f) !== heldObject.owner) {
+      } else if (!locked && (this.world.isDoorOpen(door) ?? false)) {
+        this.callbacks.showMessage(this.strings.get(1, 6));
+      } else if ((lock.specialLink & 0x1ff) !== heldObject.owner) {
         this.callbacks.showMessage(this.strings.get(1, 2));
       } else {
-        lock.flags ^= 1;
-        this.callbacks.showMessage(this.strings.get(1, (lock.flags & 1) !== 0 ? 4 : 5));
-        if ((lock.flags & 1) === 0) this.notify("unlock", door);
+        const locking = !locked;
+        if (locking) lock.flags |= 1;
+        else this.completeUnlock(door, lock);
+        this.callbacks.showMessage(this.strings.get(1, locking ? 4 : 5));
       }
       return true;
     }
 
     if (locked && lock) {
-      const keyId = lock.specialLink & 0x3f;
-      const automaticKey = inventory.find((item) => isKey(item) && item.owner === keyId);
-      if (automaticKey) {
-        lock.flags &= ~1;
-        this.callbacks.playSound?.(19, door);
-        this.callbacks.showMessage(this.strings.get(1, 5));
-        this.notify("unlock", door);
-      } else {
-        this.callbacks.showMessage(`The ${objectNoun(this.strings, door.itemId)} is locked.`);
-      }
+      this.callbacks.showMessage(`The ${objectNoun(this.strings, door.itemId)} is locked.`);
       return true;
     }
 
     const opening = !(this.world.isDoorOpen(door) ?? false);
-    this.world.setDoorOpen(door, opening);
+    const wasClosing = this.world.doorMotionState?.(door) === "closing";
+    if (!this.world.setDoorOpen(door, opening)) return true;
     this.callbacks.playSound?.((door.itemId & 7) === 6 ? 20 : 11, door);
-    if (opening) this.notify("open", door);
+    if (opening && !wasClosing) this.notify("open", door);
     return true;
   }
 
@@ -454,6 +451,12 @@ export class ActivationSystem {
       index = linked.next;
     }
     return undefined;
+  }
+
+  private completeUnlock(object: LevelObject, lock: LevelObject): void {
+    this.notify("unlock", object);
+    if ((lock.flags & 2) === 0 && this.world.deleteObject?.(lock)) return;
+    lock.flags &= ~1;
   }
 
   private useSwitch(object: LevelObject): boolean {
@@ -507,8 +510,11 @@ export class ActivationSystem {
     let nextIndex = trap.specialLink;
     switch (trap.itemId) {
       case DAMAGE_TRAP: {
+        // The executable performs this roll before every damage trap even though
+        // the computed auxiliary argument is ignored by DamageTrap_ovr107_CB2.
+        this.callbacks.random?.();
         if (trap.owner !== 0) this.callbacks.damagePlayer?.(trap.quality, true);
-        else this.callbacks.damagePlayer?.(trap.quality, false);
+        else this.callbacks.damagePlayer?.(trap.quality, false, 4);
         break;
       }
       case TELEPORT_TRAP:
@@ -530,24 +536,26 @@ export class ActivationSystem {
           height: trap.z,
           heading: trap.heading + 1 / 16,
           force: 0,
+          sourceMotionType: 0x14,
+          sourcePitch: 2,
         });
         break;
       case DO_TRAP:
         this.callbacks.doTrap?.(trap.quality, trap.owner, trap);
         if (trap.quality === 2) this.callbacks.remoteView?.(trap);
         if (trap.quality === 0x3f) this.callbacks.endGame?.();
-        if (trap.quality === 3) this.activatePlatformTrap(trap, context);
+        if (trap.quality === 3 || trap.quality === 4) this.activatePlatformTrap(trap, context);
         if (trap.quality === 5) {
           const angered = this.callbacks.trespass?.(trap.owner) ?? [];
           for (const critter of angered) {
             this.callbacks.showMessage(`${objectNoun(this.strings, critter.itemId)}${this.strings.get(1, 225)}`);
           }
-          followLink = false;
         }
         if (trap.quality === 0x18) this.activateBullfrogTrap(trap, context);
         if (trap.quality === 0x28) this.activateEmeraldPuzzle(trap, context);
         if (trap.quality === 0x2a) this.callbacks.talkToIdentity?.(25);
         if (trap.quality === 0x32) this.callbacks.talkToObject?.(251, 216);
+        if (trap.quality === 0x39) this.callbacks.playCutscene?.(3);
         if (trap.quality >= 0x3c && trap.quality <= 0x3e) {
           const quakeType = trap.quality - 0x3b;
           this.callbacks.quake?.((quakeType & 1) !== 0, (quakeType & 2) !== 0 ? trap.owner : undefined);
@@ -595,7 +603,10 @@ export class ActivationSystem {
         }
         break;
       case TEXT_STRING_TRAP:
-        this.callbacks.showMessage(this.strings.get(9, this.level.index * 64 + trap.owner));
+        this.callbacks.showMessage(this.strings.get(
+          9,
+          ((trap.quality & 0x3f) << 5) | (trap.owner & 0x3f),
+        ));
         break;
       default:
         break;
@@ -627,10 +638,10 @@ export class ActivationSystem {
     const origin = context.origin ?? context.source;
     if (!origin) return;
     const height = trap.z + (origin.flags << 3);
-    if (trap.specialLink !== 0) {
+    if (trap.quality === 4) {
       const linked = this.objectAt(trap.specialLink);
       if (linked) {
-        linked.z = height;
+        linked.z = height & 0x7f;
         this.world.refreshObject(linked);
       }
       return;
@@ -852,14 +863,14 @@ export class ActivationSystem {
     const template = this.objectAt(trap.specialLink);
     if (!template) return false;
     if (template.mobile) {
-      const position = this.callbacks.playerPosition?.();
-      if (position && this.level.objects.some((object) => (
+      const centerX = template.mobile.homeX ?? context.triggerX;
+      const centerY = template.mobile.homeY ?? context.triggerY;
+      if (this.level.objects.some((object) => (
         object !== template && object.mobile?.spawnedCritter === true &&
-        Math.abs(object.tileX + (object.x + 0.5) / 8 - position.worldX) <= 4 &&
-        Math.abs(object.tileY + (object.y + 0.5) / 8 - position.mapY) <= 4
+        Math.abs(object.tileX - centerX) <= 4 &&
+        Math.abs(object.tileY - centerY) <= 4
       ))) return false;
     }
-    if (sourceRandomModulo(random, 63) < trap.quality) return false;
     const created = this.world.createObject?.(template, context.triggerX, context.triggerY);
     if (created) {
       this.dynamicObjects.set(created.listIndex, created);

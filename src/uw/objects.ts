@@ -84,6 +84,7 @@ export interface WorldObjectCallbacks {
   playerToughness?(bodyPart: number): number;
   playerVisibilityScore?(): number;
   playerQuietnessScore?(): number;
+  playerPosition?(): { worldX: number; mapY: number; height: number };
   worldChanged?(): void;
   critterDied?(object: LevelObject): void;
   critterFatalHit?(object: LevelObject): number | undefined;
@@ -92,9 +93,11 @@ export interface WorldObjectCallbacks {
   projectileLanded?(object: LevelObject): void;
   objectSurvivesFluid?(object: LevelObject): boolean;
   objectBroken?(object: LevelObject): void;
+  objectUnlocked?(object: LevelObject): void;
   talkToNpc?(object: LevelObject): void;
   playSoundAt?(soundId: number, object: LevelObject): void;
   combatMusic?(theme: 5 | 6 | 7): void;
+  sleepPathTile?(critter: LevelObject, tileX: number, tileY: number): void;
   applyPlayerSpellEffect?(effect: string, duration: number): void;
   dispelPlayerHunger?(): void;
   tybalOrbDestroyed?(): boolean;
@@ -181,6 +184,7 @@ interface ProjectileRuntime {
   persistOnStop?: boolean;
   rollMissileDamage?: boolean;
   playerMissileSkill?: number;
+  sourceContinuousCoordinates?: boolean;
 }
 
 interface AnimoRuntime {
@@ -964,6 +968,18 @@ export function sourceCritterGoal6Speed(
   return movementSpeed;
 }
 
+export function sourceCritterOutsideTravelRange(
+  tileX: number,
+  tileY: number,
+  destinationTileX: number,
+  destinationTileY: number,
+  travelRange: number,
+): boolean {
+  const deltaX = destinationTileX - tileX;
+  const deltaY = destinationTileY - tileY;
+  return deltaX * deltaX + deltaY * deltaY > travelRange * travelRange;
+}
+
 export function sourceSummonedCritterItemId(
   critters: readonly CritterProperty[],
   monsterLevel: number,
@@ -1020,6 +1036,25 @@ export function sourceCritterCanEnterFluidTile(
   if (flier) return true;
   if (swimmer) return water;
   return !water && !lava;
+}
+
+export function sourceSleepResetTilePosition(tileType: TileType): {
+  rawX: number;
+  rawY: number;
+} | undefined {
+  switch (tileType) {
+    case TileType.Solid:
+      return undefined;
+    case TileType.DiagonalSE:
+    case TileType.DiagonalNW:
+      return { rawX: 6, rawY: 1 };
+    case TileType.DiagonalSW:
+      return { rawX: 1, rawY: 1 };
+    case TileType.DiagonalNE:
+      return { rawX: 6, rawY: 6 };
+    default:
+      return { rawX: 4, rawY: 4 };
+  }
 }
 
 const SOURCE_TILE_TRAVERSAL_FLAGS = [
@@ -1187,6 +1222,27 @@ function pointSegmentDistance(point: MapPoint, segment: MapSegment): number {
     point.x - (segment.start.x + dx * amount),
     point.y - (segment.start.y + dy * amount),
   );
+}
+
+function segmentIntersectsBounds(
+  segment: MapSegment,
+  bounds: { minimumX: number; maximumX: number; minimumY: number; maximumY: number },
+): boolean {
+  let minimumAmount = 0;
+  let maximumAmount = 1;
+  const dx = segment.end.x - segment.start.x;
+  const dy = segment.end.y - segment.start.y;
+  const clip = (start: number, delta: number, minimum: number, maximum: number): boolean => {
+    if (delta === 0) return start >= minimum && start <= maximum;
+    let entry = (minimum - start) / delta;
+    let exit = (maximum - start) / delta;
+    if (entry > exit) [entry, exit] = [exit, entry];
+    minimumAmount = Math.max(minimumAmount, entry);
+    maximumAmount = Math.min(maximumAmount, exit);
+    return minimumAmount <= maximumAmount;
+  };
+  return clip(segment.start.x, dx, bounds.minimumX, bounds.maximumX) &&
+    clip(segment.start.y, dy, bounds.minimumY, bounds.maximumY);
 }
 
 export function sourceCollisionTangentYaw(
@@ -2030,10 +2086,159 @@ export class WorldObjects {
     return this.critters.some((critter) => {
       if (this.removedObjects.has(critter.object)) return false;
       const mobile = critter.object.mobile;
-      if (!mobile || mobile.attitude !== 0 || ![4, 5, 9].includes(mobile.goal)) return false;
+      if (!mobile || (mobile.hunger & 1) === 0 || ![4, 5, 9].includes(mobile.goal)) return false;
       return Math.abs(critter.object.tileX + 0.5 - worldX) <= tileRadius &&
         Math.abs(critter.object.tileY + 0.5 - mapY) <= tileRadius;
     });
+  }
+
+  awakenHostileForSleep(
+    worldX: number,
+    mapY: number,
+    playerHeight: number,
+    random: () => number = this.nextRandom,
+  ): boolean {
+    const playerTileX = Math.floor(worldX);
+    const playerTileY = Math.floor(mapY);
+    const candidates = [...this.critters].sort((left, right) =>
+      left.object.tileX - right.object.tileX ||
+      left.object.tileY - right.object.tileY ||
+      left.object.listIndex - right.object.listIndex);
+    for (const critter of candidates) {
+      const object = critter.object;
+      const mobile = object.mobile;
+      const property = this.assets.specificObjectProperties?.critters[object.itemId - 0x40];
+      const radius = this.assets.objectProperties?.[object.itemId]?.radius ?? 0;
+      if (
+        !mobile || !property || mobile.attitude !== 0 || this.removedObjects.has(object) ||
+        Math.abs(object.tileX - playerTileX) > 8 || Math.abs(object.tileY - playerTileY) > 8
+      ) continue;
+      if (sourceRandomModulo(random, 2) === 0) continue;
+      const deltaX = object.tileX - playerTileX;
+      const deltaY = object.tileY - playerTileY;
+      if (deltaX * deltaX + deltaY * deltaY > property.travelRange ** 2 * 3) continue;
+      const path = sourceFindTilePath(
+        this.level,
+        object.tileX,
+        object.tileY,
+        playerTileX,
+        playerTileY,
+        property.swimmer,
+        property.flier,
+      );
+      if (path.length < 2) continue;
+      for (const point of path) {
+        this.callbacks?.sleepPathTile?.(object, Math.floor(point.x), Math.floor(point.y));
+      }
+      if (this.removedObjects.has(object)) return false;
+      const destination = path[path.length - 2]!;
+      const tileX = Math.floor(destination.x);
+      const tileY = Math.floor(destination.y);
+      const tile = tileAt(this.level, tileX, tileY);
+      if (!tile) continue;
+      const height = floorHeightAt(tile, destination.x - tileX, destination.y - tileY) * HEIGHT_SCALE;
+      if (!this.canOccupy(destination.x, destination.y, height, radius / 8, object)) continue;
+      critter.sprite.position.set(destination.x, height, -destination.y);
+      object.tileX = tileX;
+      object.tileY = tileY;
+      object.x = THREE.MathUtils.clamp(Math.round((destination.x - tileX) * 8 - 1), 0, 7);
+      object.y = THREE.MathUtils.clamp(Math.round((destination.y - tileY) * 8 - 1), 0, 7);
+      object.z = Math.round(height / HEIGHT_SCALE);
+      object.heading = sourceVectorHeading(playerTileX - tileX, playerTileY - tileY);
+      mobile.homeX = tileX;
+      mobile.homeY = tileY;
+      mobile.goal = 5;
+      mobile.goalTarget = 1;
+      mobile.targetX = playerTileX;
+      mobile.targetY = playerTileY;
+      mobile.targetZHeight = THREE.MathUtils.clamp(
+        Math.floor(playerHeight / HEIGHT_SCALE / 8),
+        0,
+        0x0f,
+      );
+      mobile.hunger = (mobile.hunger & 0xfe) | 1;
+      linkLevelObjectToTile(this.level, object);
+      this.callbacks?.worldChanged?.();
+      return true;
+    }
+    return false;
+  }
+
+  resetMobileObjectsAfterSleep(random: () => number = this.nextRandom): void {
+    for (let index = this.projectiles.length - 1; index >= 0; index -= 1) {
+      const projectile = this.projectiles[index]!;
+      if (!this.settleProjectile(projectile, random)) {
+        for (const root of projectile.roots) this.group.remove(root);
+        this.rootsByObject.delete(projectile.object);
+        this.removedObjects.add(projectile.object);
+        releaseLevelObject(this.level, projectile.object);
+      }
+      this.projectiles.splice(index, 1);
+    }
+    const attitudeAdjustments = new Int8Array(0x40);
+    for (const critter of this.critters) {
+      const object = critter.object;
+      const mobile = object.mobile;
+      const property = this.assets.specificObjectProperties?.critters[object.itemId - 0x40];
+      if (!mobile || !property || this.removedObjects.has(object)) continue;
+      if (mobile.spawnedCritter) {
+        this.deleteObject(object);
+        continue;
+      }
+      critter.path = [];
+      critter.pathTargetX = -1;
+      critter.pathTargetY = -1;
+      critter.repathRemaining = 0;
+      critter.attackCooldown = 0;
+      critter.attackAnimationRemaining = undefined;
+      critter.rangedImpactRemaining = undefined;
+      critter.accumulatedDamage = 0;
+      critter.awarenessRemaining = 0;
+      mobile.hunger &= 0x0c;
+      object.heading = sourceRandomModulo(random, 8);
+      if (critter.health < property.vitality && !mobile.statusFlag0200) {
+        critter.health = Math.floor((critter.health + property.vitality) / 2);
+        mobile.hitPoints = critter.health;
+      }
+      if (!mobile.active) {
+        const generalType = property.generalTypeStringIndex & 0x3f;
+        if (mobile.attitude === 0) {
+          attitudeAdjustments[generalType] = attitudeAdjustments[generalType]! - 1;
+        } else if (mobile.attitude === 3) {
+          attitudeAdjustments[generalType] = attitudeAdjustments[generalType]! + 1;
+        }
+      }
+      if (object.tileX === mobile.homeX && object.tileY === mobile.homeY) continue;
+      const homeTile = tileAt(this.level, mobile.homeX, mobile.homeY);
+      if (!homeTile) continue;
+      const resetPosition = sourceSleepResetTilePosition(homeTile.type);
+      if (!resetPosition) continue;
+      const homeWorldX = mobile.homeX + (resetPosition.rawX + 1) / 8;
+      const homeWorldY = mobile.homeY + (resetPosition.rawY + 1) / 8;
+      const homeHeightRaw = property.flier
+        ? (homeTile.floorHeight + 0x80) >> 1
+        : homeTile.floorHeight;
+      const homeHeight = homeHeightRaw * HEIGHT_SCALE;
+      const radius = (this.assets.objectProperties?.[object.itemId]?.radius ?? 0) / 8;
+      if (!this.canOccupy(homeWorldX, homeWorldY, homeHeight, radius, object)) continue;
+      critter.sprite.position.set(homeWorldX, homeHeight, -homeWorldY);
+      object.tileX = mobile.homeX;
+      object.tileY = mobile.homeY;
+      object.x = resetPosition.rawX;
+      object.y = resetPosition.rawY;
+      object.z = homeHeightRaw;
+      linkLevelObjectToTile(this.level, object);
+    }
+    for (const critter of this.critters) {
+      const object = critter.object;
+      const mobile = object.mobile;
+      const property = this.assets.specificObjectProperties?.critters[object.itemId - 0x40];
+      if (!mobile || !property || mobile.active || this.removedObjects.has(object)) continue;
+      const adjustment = attitudeAdjustments[property.generalTypeStringIndex & 0x3f]!;
+      if (adjustment < 0) mobile.attitude = Math.max(0, mobile.attitude + adjustment);
+      else if (adjustment > 0) mobile.attitude = Math.min(3, mobile.attitude + adjustment);
+    }
+    this.callbacks?.worldChanged?.();
   }
 
   closeAllDoors(): void {
@@ -2259,13 +2464,21 @@ export class WorldObjects {
     const amount = Math.min(deltaSeconds, 0.05) / DOOR_TRAVEL_SECONDS;
     for (const door of this.doors) {
       if (door.openness === door.target) continue;
-      door.openness = door.target > door.openness
+      const nextOpenness = door.target > door.openness
         ? Math.min(door.target, door.openness + amount)
         : Math.max(door.target, door.openness - amount);
+      if (door.target === 0 && this.doorTransitionBlocked(door, nextOpenness)) {
+        this.setDoorOpen(door.object, true);
+        continue;
+      }
+      door.openness = nextOpenness;
       if (door.portcullis) {
         door.leaf.position.y = door.openness * PORTCULLIS_LIFT;
       } else {
         door.pivot.rotation.y = door.closedAngle + door.openness * door.openingSign * Math.PI / 2;
+      }
+      if (door.target === 0 && door.openness === 0) {
+        this.callbacks?.playSoundAt?.(12, door.object);
       }
     }
 
@@ -2338,7 +2551,11 @@ export class WorldObjects {
             landed = true;
             valid = false;
           }
-          this.syncMovingObjectPosition(projectile.object, root.position);
+          this.syncMovingObjectPosition(
+            projectile.object,
+            root.position,
+            projectile.sourceContinuousCoordinates,
+          );
           continue;
         }
         const previousPosition = root.position.clone();
@@ -2549,7 +2766,10 @@ export class WorldObjects {
     this.advanceCritterAnimation(critter, true, moving);
   }
 
-  private settleProjectile(projectile: ProjectileRuntime): boolean {
+  private settleProjectile(
+    projectile: ProjectileRuntime,
+    random: () => number = this.nextRandom,
+  ): boolean {
     const root = projectile.roots[0];
     if (!root) return false;
     const tileX = Math.floor(root.position.x);
@@ -2581,7 +2801,7 @@ export class WorldObjects {
         this.assets.objectProperties,
         this.level.objectTable,
         tile.isWater,
-        this.nextRandom,
+        random,
       );
     if (!survives) {
       this.deleteObject(projectile.object);
@@ -2802,6 +3022,7 @@ export class WorldObjects {
           mobile.goalTarget = 1;
           mobile.targetX = playerTileX;
           mobile.targetY = playerTileY;
+          mobile.hunger |= 1;
         }
       } else if (
         (mobile.goal === 5 || mobile.goal === 9) && mobile.goalTarget === 1 &&
@@ -2825,6 +3046,7 @@ export class WorldObjects {
           mobile.goal = mobile.level === 0 ? 2 : mobile.level;
           mobile.goalTarget = mobile.level === 0 ? 0 : 1;
           mobile.level = 0;
+          mobile.hunger &= 0xfe;
         }
       }
     }
@@ -3133,12 +3355,7 @@ export class WorldObjects {
       (mobile.goal === 1 || mobile.goal === 12) &&
       critter.object.tileX === critter.object.quality && critter.object.tileY === critter.object.owner
     ) {
-      if (mobile.goal === 1) {
-        mobile.goal = 8;
-        mobile.goalTarget = 0;
-      } else {
-        mobile.projectileSpeed = 6;
-      }
+      if (mobile.goal === 12) mobile.projectileSpeed = 6;
       return false;
     }
     if (mobile.goal === 11) {
@@ -3148,21 +3365,8 @@ export class WorldObjects {
       const headingVector = sourceFineHeadingVector(mobile.projectileHeading);
       targetX = critter.sprite.position.x + headingVector.x;
       targetY = -critter.sprite.position.z + headingVector.mapY;
-    } else if (mobile.goal === 13 || mobile.goal === 14) {
+    } else if (mobile.goal >= 13) {
       mobile.projectileSpeed = 7;
-      return false;
-    } else if (mobile.goal === 15) {
-      mobile.projectileSpeed = 7;
-      if (mobile.goalTarget > 0) {
-        mobile.goalTarget -= 1;
-      } else if (mobile.level === 0) {
-        mobile.goal = 2;
-        mobile.goalTarget = 0;
-      } else {
-        mobile.goal = mobile.level;
-        mobile.goalTarget = 1;
-        mobile.level = 0;
-      }
       return false;
     } else if (
       mobile.goal === 9 &&
@@ -3199,10 +3403,13 @@ export class WorldObjects {
       const awayDistance = Math.hypot(awayX, awayY) || 1;
       targetX = critter.sprite.position.x + awayX / awayDistance * 4;
       targetY = -critter.sprite.position.z + awayY / awayDistance * 4;
-    } else if ((mobile.goal === 4 || mobile.goal === 8) && Math.hypot(
-      critter.object.quality + 0.5 - critter.sprite.position.x,
-      critter.object.owner + 0.5 + critter.sprite.position.z,
-    ) > property.travelRange) {
+    } else if ((mobile.goal === 4 || mobile.goal === 8) && sourceCritterOutsideTravelRange(
+      critter.object.tileX,
+      critter.object.tileY,
+      critter.object.quality,
+      critter.object.owner,
+      property.travelRange,
+    )) {
       targetX = critter.object.quality + 0.5;
       targetY = critter.object.owner + 0.5;
     } else if (mobile.goal === 2 || mobile.goal === 4 || mobile.goal === 8) {
@@ -3491,6 +3698,58 @@ export class WorldObjects {
     return undefined;
   }
 
+  private doorTransitionBlocked(door: DoorRuntime, openness: number): boolean {
+    const verticalBottom = door.portcullis
+      ? door.floorHeight + openness * PORTCULLIS_LIFT
+      : door.floorHeight;
+    const verticalTop = verticalBottom + DOOR_HEIGHT;
+    const segment = door.portcullis
+      ? {
+          start: along(door.hinge, door.closedAngle, -DOOR_WIDTH / 2),
+          end: along(door.hinge, door.closedAngle, DOOR_WIDTH / 2),
+        }
+      : {
+          start: door.hinge,
+          end: along(
+            door.hinge,
+            door.closedAngle + openness * door.openingSign * Math.PI / 2,
+            DOOR_WIDTH,
+          ),
+        };
+    const player = this.callbacks?.playerPosition?.();
+    if (player) {
+      const playerProperty = this.assets.objectProperties?.[0x7f];
+      const playerTop = player.height + (playerProperty?.height ?? 0x17) * HEIGHT_SCALE;
+      if (player.height < verticalTop && playerTop > verticalBottom) {
+        const radius = (playerProperty?.radius ?? 2) / 8;
+        if (pointSegmentDistance({ x: player.worldX, y: player.mapY }, segment) < radius + 0.02) {
+          return true;
+        }
+      }
+    }
+    for (const object of this.level.objects) {
+      if (
+        object === door.object || object.hidden || this.removedObjects.has(object) ||
+        isDoor(object) || (object.itemId >> 6) >= 6 ||
+        this.projectiles.some((projectile) => projectile.object === object)
+      ) continue;
+      const property = this.assets.objectProperties?.[object.itemId];
+      if (!property || property.noCollision || property.height === 0 || property.radius === 0) continue;
+      const objectBottom = object.z * HEIGHT_SCALE;
+      const objectTop = (object.z + property.height) * HEIGHT_SCALE;
+      if (objectBottom >= verticalTop || objectTop <= verticalBottom) continue;
+      const rawBounds = sourceObjectHorizontalCollisionBounds(object, property.radius);
+      const bounds = {
+        minimumX: rawBounds.minimumX / 8 - 0.02,
+        maximumX: rawBounds.maximumX / 8 + 0.02,
+        minimumY: rawBounds.minimumY / 8 - 0.02,
+        maximumY: rawBounds.maximumY / 8 + 0.02,
+      };
+      if (segmentIntersectsBounds(segment, bounds)) return true;
+    }
+    return false;
+  }
+
   private blockingDoorAt(
     worldX: number,
     mapY: number,
@@ -3533,7 +3792,9 @@ export class WorldObjects {
     }
     if (property.doorOpenSkill !== 0 && sourceRandomModulo(random, 2) !== 0) {
       if (lock && locked && sourceCritterUnlocksDoor(property.doorOpenSkill, lock.z, random)) {
-        lock.flags &= ~1;
+        this.callbacks?.objectUnlocked?.(door.object);
+        if ((lock.flags & 2) === 0) this.deleteObject(lock);
+        else lock.flags &= ~1;
         this.callbacks?.worldChanged?.();
       }
       return;
@@ -3699,10 +3960,23 @@ export class WorldObjects {
     return this.doorByObject.get(object)?.target === 1;
   }
 
+  doorMotionState(object: LevelObject): "opening" | "closing" | "settled" | undefined {
+    const door = this.doorByObject.get(object);
+    if (!door) return undefined;
+    if (door.openness === door.target) return "settled";
+    return door.target === 1 ? "opening" : "closing";
+  }
+
   setDoorOpen(object: LevelObject, open: boolean): boolean {
     const door = this.doorByObject.get(object);
     if (!door) return false;
+    if (door.openness !== door.target) {
+      if (door.target === 1 || !open) return false;
+    } else if ((door.target === 1) === open) {
+      return false;
+    }
     door.target = open ? 1 : 0;
+    if (open) object.owner = 0;
     const encodedOpen = object.itemId >= DOOR_FIRST + 8;
     if (encodedOpen !== open) object.itemId += open ? 8 : -8;
     return true;
@@ -3828,6 +4102,24 @@ export class WorldObjects {
       THREE.MathUtils.clamp(Math.round(fractionY * 8 - 1), 0, 7),
       floorHeightAt(tile, fractionX, fractionY),
     );
+  }
+
+  placeSourceTrapAt(object: LevelObject, tileX: number, tileY: number): boolean {
+    const tile = tileAt(this.level, tileX, tileY);
+    if (!tile || tile.type === TileType.Solid) return false;
+    const placed = this.attachObjectAtTile(
+      object,
+      tileX,
+      tileY,
+      3,
+      3,
+      tile.floorHeight,
+      false,
+    );
+    if (!placed) return false;
+    object.hidden = true;
+    for (const root of this.rootsByObject.get(object) ?? []) root.visible = false;
+    return true;
   }
 
   placeConversationObjectAtTile(object: LevelObject, tileX: number, tileY: number): boolean {
@@ -3981,7 +4273,39 @@ export class WorldObjects {
       next: 0,
       hidden: false,
       mobile: template.mobile ? { ...template.mobile } : undefined,
+      sourceSpell: template.sourceSpell ? { ...template.sourceSpell } : undefined,
+      sourceDamageTrap: template.sourceDamageTrap ? { ...template.sourceDamageTrap } : undefined,
     };
+    let clonedLinked: LevelObject | undefined;
+    if (!object.quantityFlag && object.specialLink !== 0) {
+      const linkedTemplate = this.level.objectTable[object.specialLink];
+      const linkedIndex = linkedTemplate
+        ? allocateLevelObjectIndex(this.level, false)
+        : undefined;
+      if (linkedTemplate && linkedIndex !== undefined) {
+        clonedLinked = {
+          ...linkedTemplate,
+          listIndex: linkedIndex,
+          next: 0,
+          specialLink: linkedTemplate.quantityFlag ? linkedTemplate.specialLink : 0,
+          mobile: undefined,
+          sourceSpell: linkedTemplate.quantityFlag && linkedTemplate.sourceSpell
+            ? { ...linkedTemplate.sourceSpell }
+            : undefined,
+          sourceDamageTrap: linkedTemplate.quantityFlag && linkedTemplate.sourceDamageTrap
+            ? { ...linkedTemplate.sourceDamageTrap }
+            : undefined,
+        };
+        registerLevelObject(this.level, clonedLinked, false);
+        object.specialLink = linkedIndex;
+        if (object.sourceSpell?.linkedObjectIndex === template.specialLink) {
+          object.sourceSpell.linkedObjectIndex = linkedIndex;
+        }
+        if (object.sourceDamageTrap?.linkedObjectIndex === template.specialLink) {
+          object.sourceDamageTrap.linkedObjectIndex = linkedIndex;
+        }
+      }
+    }
     const firstChild = this.group.children.length;
     if (object.itemId >= 0x40 && object.itemId < 0x80) {
       const critter = addCritter(this.group, object, this.assets);
@@ -3997,6 +4321,7 @@ export class WorldObjects {
     if (roots.length === 0) {
       registerLevelObject(this.level, object, false);
       releaseLevelObject(this.level, object);
+      if (clonedLinked) releaseLevelObject(this.level, clonedLinked);
       return undefined;
     }
     for (const root of roots) root.userData.object = object;
@@ -4037,20 +4362,42 @@ export class WorldObjects {
       return undefined;
     }
     const headingVector = sourceFineHeadingVector(event.heading * 32);
-    const speed = Math.max(1.5, event.force * 0.2);
-    for (const root of roots) root.userData.object = object;
+    const speed = event.sourceMotionType === undefined
+      ? Math.max(1.5, event.force * 0.2)
+      : sourceProjectileSpeedTilesPerSecond(event.sourceMotionType);
+    const verticalSpeed = ((event.sourcePitch ?? 0) << 6) / 256;
+    const sourceAttack = sourceCritterProjectileAttack(
+      event.itemId,
+      this.assets.specificObjectProperties?.rangedProjectiles ?? [],
+    );
+    const sourcePosition = new THREE.Vector3(
+      event.tileX + event.offsetX / 8 + 15 / 256,
+      event.height * HEIGHT_SCALE,
+      -(event.tileY + event.offsetY / 8 + 15 / 256),
+    );
+    for (const root of roots) {
+      root.userData.object = object;
+      root.position.copy(sourcePosition);
+    }
     this.rootsByObject.set(object, roots);
     registerLevelObject(this.level, object, false);
     this.projectiles.push({
       object,
       roots,
-      velocity: new THREE.Vector3(headingVector.x * speed, 0, -headingVector.mapY * speed),
+      velocity: new THREE.Vector3(
+        headingVector.x * speed,
+        verticalSpeed,
+        -headingVector.mapY * speed,
+      ),
       remaining: 4,
       targetsPlayer: true,
-      damage: this.assets.specificObjectProperties?.rangedProjectiles[event.itemId - 0x10]?.damage ?? 1,
-      damageType: this.assets.specificObjectProperties?.rangedProjectiles[event.itemId - 0x10]?.damageType,
+      damage: sourceAttack.damage,
+      damageType: sourceAttack.damageType,
       attackScore: 40,
+      rollMissileDamage: true,
+      sourceContinuousCoordinates: true,
     });
+    this.callbacks?.playSoundAt?.(10, object);
     return object;
   }
 
@@ -4111,7 +4458,11 @@ export class WorldObjects {
     return object;
   }
 
-  private syncMovingObjectPosition(object: LevelObject, position: THREE.Vector3): void {
+  private syncMovingObjectPosition(
+    object: LevelObject,
+    position: THREE.Vector3,
+    sourceContinuousCoordinates = false,
+  ): void {
     const tileX = Math.floor(position.x);
     const tileY = Math.floor(-position.z);
     if (object.tileX !== tileX || object.tileY !== tileY) {
@@ -4120,8 +4471,20 @@ export class WorldObjects {
       object.tileY = tileY;
       linkLevelObjectToTile(this.level, object);
     }
-    object.x = THREE.MathUtils.clamp(Math.round((position.x - tileX) * 8 - 1), 0, 7);
-    object.y = THREE.MathUtils.clamp(Math.round((-position.z - tileY) * 8 - 1), 0, 7);
+    object.x = THREE.MathUtils.clamp(
+      sourceContinuousCoordinates
+        ? Math.floor((position.x - tileX) * 8)
+        : Math.round((position.x - tileX) * 8 - 1),
+      0,
+      7,
+    );
+    object.y = THREE.MathUtils.clamp(
+      sourceContinuousCoordinates
+        ? Math.floor((-position.z - tileY) * 8)
+        : Math.round((-position.z - tileY) * 8 - 1),
+      0,
+      7,
+    );
     object.z = THREE.MathUtils.clamp(Math.round(position.y / HEIGHT_SCALE), 0, CEILING_HEIGHT - 1);
   }
 
@@ -4447,7 +4810,7 @@ export class WorldObjects {
       return { hit: true, killed: false, remainingVitality };
     }
     object.quality = remainingVitality;
-    if (remainingVitality > 0 || object.itemId >= DOOR_FIRST + 8) {
+    if (remainingVitality > 0) {
       return { hit: true, killed: false, remainingVitality };
     }
     let link = object.specialLink;
@@ -4456,10 +4819,11 @@ export class WorldObjects {
       visited.add(link);
       const linked = this.level.objectTable[link];
       if (!linked) break;
-      if (linked.itemId === 0x10f) linked.flags &= ~1;
-      link = linked.next;
+      const next = linked.next;
+      if (linked.itemId === 0x10f) this.deleteObject(linked);
+      link = next;
     }
-    this.setDoorOpen(object, true);
+    if (object.itemId < DOOR_FIRST + 8) this.setDoorOpen(object, true);
     this.callbacks?.objectBroken?.(object);
     this.callbacks?.worldChanged?.();
     return { hit: true, killed: true, remainingVitality: 0 };

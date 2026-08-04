@@ -612,6 +612,7 @@ export interface SourceBedrollSleepState {
   fatigue: number;
   intoxication: number;
   poisonResistance: boolean;
+  sleepMethod?: -2 | 0 | 1;
 }
 
 export interface SourceBedrollSleepResult extends SourceBedrollSleepState {
@@ -621,6 +622,47 @@ export interface SourceBedrollSleepResult extends SourceBedrollSleepState {
   foodFactor: 0 | 1;
   starved: boolean;
   completed: boolean;
+  interrupted?: boolean;
+}
+
+export interface SourceSleepFirstPhaseResolution {
+  interrupted?: boolean;
+  vitality?: number;
+  terminal?: boolean;
+}
+
+export interface SourceAlcoholSleepSurfaceResult {
+  vitality: number;
+  rawSurfaceDamage: boolean;
+  voidDamage: number;
+}
+
+export function sourceAlcoholSleepSurfaceDamage(
+  vitality: number,
+  initialFluidSurface: boolean,
+  finalFluidSurface: boolean,
+  airborneAfterSettling: boolean,
+  protectedMotion: boolean,
+  damageScaleFlags: number,
+  random: () => number = Math.random,
+): SourceAlcoholSleepSurfaceResult {
+  let nextVitality = Math.max(0, Math.floor(vitality));
+  let rawSurfaceDamage = false;
+  let voidDamage = 0;
+  if (initialFluidSurface) {
+    nextVitality = 0;
+    rawSurfaceDamage = true;
+  }
+  if (airborneAfterSettling && !protectedMotion) {
+    const rolledDamage = 0x0c + sourceRandomModulo(random, 6) * 0x0a;
+    voidDamage = sourceScaledDamage(rolledDamage, damageScaleFlags, 0x10, random);
+    nextVitality = Math.max(0, nextVitality - voidDamage);
+  }
+  if (finalFluidSurface) {
+    nextVitality = 0;
+    rawSurfaceDamage = true;
+  }
+  return { vitality: nextVitality, rawSurfaceDamage, voidDamage };
 }
 
 export function levelForExperience(experience: number): number {
@@ -647,6 +689,10 @@ function sourceRandomIndex(exclusiveMaximum: number, random: () => number): numb
 export function sourceBedrollSleep(
   state: SourceBedrollSleepState,
   random: () => number = Math.random,
+  resolveAfterFirstPhase?: (
+    firstHours: number,
+    vitality: number,
+  ) => boolean | SourceSleepFirstPhaseResolution,
 ): SourceBedrollSleepResult {
   const firstHours = 2 + sourceRandomIndex(5, random);
   const poisonDamage = state.poisonResistance
@@ -667,25 +713,64 @@ export function sourceBedrollSleep(
     };
   }
 
+  const phaseResolution = resolveAfterFirstPhase?.(firstHours, vitality);
+  const interrupted = typeof phaseResolution === "boolean"
+    ? phaseResolution
+    : phaseResolution?.interrupted ?? false;
+  if (typeof phaseResolution === "object" && phaseResolution.vitality !== undefined) {
+    vitality = Math.max(0, Math.floor(phaseResolution.vitality));
+  }
+  if ((typeof phaseResolution === "object" && phaseResolution.terminal) || vitality === 0) {
+    return {
+      ...state,
+      vitality,
+      poisonStrength: 0,
+      firstHours,
+      secondHours: 0,
+      totalHours: firstHours,
+      foodFactor: 0,
+      starved: false,
+      completed: false,
+    };
+  }
+
+  if (interrupted) {
+    return {
+      ...state,
+      vitality,
+      poisonStrength: 0,
+      foodLevel: Math.max(0, state.foodLevel - 0x0c - sourceRandomMask(random, 0x0f)),
+      fatigue: Math.max(0, state.fatigue - 0x20),
+      intoxication: Math.max(0, state.intoxication - 0x10),
+      firstHours,
+      secondHours: 0,
+      totalHours: firstHours,
+      foodFactor: 0,
+      starved: false,
+      completed: false,
+      interrupted: true,
+    };
+  }
+
   let secondHours = 7 + sourceRandomIndex(4, random) - firstHours;
   if (vitality < 10) secondHours += 1 + sourceRandomIndex(2, random);
-  const foodFactor = state.foodLevel >= 0x40 ? 1 : 0;
+  const foodFactor = state.foodLevel > 0x40 && (state.sleepMethod ?? 1) > 0 ? 1 : 0;
   const fatigueFactor = Math.min(5, 2 + Math.floor(state.fatigue / 2));
   const starved = state.foodLevel === 0;
   let mana = state.mana;
   if (starved) {
     vitality = Math.max(0, vitality - 2);
   } else {
-    const regeneration = fatigueFactor * foodFactor;
+    const regeneration = (fatigueFactor * foodFactor) + fatigueFactor - 1;
     vitality = Math.min(
       state.maximumVitality,
-      vitality + 1 + (((sourceRandomIndex(4, random) + regeneration) * state.maximumVitality) >> 4),
+      vitality + 1 + (((sourceRandomMask(random, 3) + regeneration) * state.maximumVitality) >> 4),
     );
     mana = Math.min(state.maximumMana, mana + 6);
     const manaFactor = ((fatigueFactor + 1) * foodFactor) + fatigueFactor - 1;
     mana = Math.min(
       state.maximumMana,
-      mana + 1 + ((state.maximumMana * (manaFactor + sourceRandomIndex(4, random))) >> 4),
+      mana + 1 + ((state.maximumMana * (manaFactor + sourceRandomMask(random, 3))) >> 4),
     );
   }
   return {
@@ -693,9 +778,9 @@ export function sourceBedrollSleep(
     vitality,
     mana,
     poisonStrength: 0,
-    foodLevel: Math.max(0, state.foodLevel - 2 - sourceRandomIndex(31, random)),
+    foodLevel: Math.max(0, state.foodLevel - 0x18 - sourceRandomMask(random, 0x1f)),
     fatigue: 0,
-    intoxication: Math.max(0, state.intoxication - 0x10),
+    intoxication: Math.max(0, state.intoxication - 0x20),
     firstHours,
     secondHours,
     totalHours: firstHours + secondHours,
@@ -806,6 +891,72 @@ export function sourcePositiveNutrition(
     vitality: Math.min(maximumVitality, vitality + healing),
     foodHealthBonus: 0,
   };
+}
+
+export type SourceAlcoholOutcome = "collapse" | "shaken" | "healed" | "none";
+
+export interface SourceAlcoholConsumption {
+  intoxication: number;
+  outcome: SourceAlcoholOutcome;
+}
+
+export function sourceAlcoholConsumption(
+  strength: number,
+  intoxication: number,
+  nutrition: number,
+  random: () => number = Math.random,
+): SourceAlcoholConsumption {
+  const nextIntoxication = Math.min(0x3f, Math.max(0, intoxication) - Math.min(-2, nutrition));
+  const result = skillRoll(strength, nextIntoxication, random);
+  return {
+    intoxication: nextIntoxication,
+    outcome: result === SkillRollResult.CriticalFailure
+      ? "collapse"
+      : result === SkillRollResult.Failure
+        ? "shaken"
+        : result === SkillRollResult.CriticalSuccess
+          ? "healed"
+          : "none",
+  };
+}
+
+export interface SourceMushroomConsumption {
+  mana: number;
+  hallucinationDuration: number;
+}
+
+export function sourceMushroomConsumption(
+  intelligence: number,
+  mana: number,
+  maximumMana: number,
+  hallucinationDuration: number,
+  random: () => number = Math.random,
+): SourceMushroomConsumption {
+  const result = skillRoll(intelligence, 0x14, random);
+  const manaRestored = result === SkillRollResult.Failure
+    ? 0
+    : Math.floor(sourceRandomInteger(random) * 3 / 0x8000);
+  const stability = Math.min(
+    3,
+    Math.ceil(Math.max(0, hallucinationDuration) / SOURCE_PLAYER_STATUS_TICK_SECONDS) + 1,
+  );
+  return {
+    mana: Math.min(maximumMana, mana + manaRestored),
+    hallucinationDuration: stability * SOURCE_PLAYER_STATUS_TICK_SECONDS,
+  };
+}
+
+export function sourcePoisonMushroomStrength(poisonStrength: number): number {
+  const current = Math.max(0, Math.min(0x0f, Math.floor(poisonStrength)));
+  if (current < 4) return 4;
+  return current < 0x0d ? current + 2 : current;
+}
+
+export interface SourceFoodConsumptionResult {
+  consumed: boolean;
+  alcoholOutcome?: SourceAlcoholOutcome;
+  hallucinationDuration?: number;
+  intoxication?: number;
 }
 
 export function sourceSilverTreeResurrection(
@@ -1368,10 +1519,17 @@ export class PlayerController {
   }
 
   get canCamp(): boolean {
-    return this.grounded && this.terrain === "ground" && !this.remoteView;
+    return this.level.index !== 8 && this.grounded && this.terrain === "ground" && !this.remoteView;
   }
 
-  sleepWithBedroll(random: () => number = this.random): SourceBedrollSleepResult {
+  sleepWithBedroll(
+    sleepMethod: -2 | 0 | 1 = 1,
+    random: () => number = this.random,
+    resolveAfterFirstPhase?: (
+      firstHours: number,
+      vitality: number,
+    ) => boolean | SourceSleepFirstPhaseResolution,
+  ): SourceBedrollSleepResult {
     this.spellEffects.clear();
     const result = sourceBedrollSleep({
       vitality: this.currentVitality,
@@ -1383,7 +1541,8 @@ export class PlayerController {
       fatigue: this.fatigue,
       intoxication: this.intoxication,
       poisonResistance: (this.equipmentEffects.damageScaleFlags & 0x10) !== 0,
-    }, random);
+      sleepMethod,
+    }, random, resolveAfterFirstPhase);
     this.currentVitality = result.vitality;
     this.currentMana = result.mana;
     this.poisonStrength = result.poisonStrength;
@@ -1392,6 +1551,34 @@ export class PlayerController {
     this.intoxication = result.intoxication;
     this.elapsedGameSeconds += sourceElapsedSecondsForSleepHours(result.totalHours);
     return result;
+  }
+
+  resolveAlcoholSleepSurface(
+    vitality: number,
+    random: () => number = this.random,
+  ): SourceAlcoholSleepSurfaceResult {
+    const initialFluidSurface = this.terrain !== "ground";
+    const worldX = this.camera.position.x;
+    const mapY = -this.camera.position.z;
+    const floor = this.floorAt(worldX, mapY);
+    this.planarMomentum = 0;
+    this.verticalVelocity = 0;
+    if (floor === undefined) {
+      this.grounded = false;
+    } else {
+      this.camera.position.y = floor + EYE_HEIGHT;
+      this.grounded = true;
+    }
+    const finalFluidSurface = this.terrain !== "ground";
+    return sourceAlcoholSleepSurfaceDamage(
+      vitality,
+      initialFluidSurface,
+      finalFluidSurface,
+      !this.grounded,
+      this.equipmentEffects.slowFall || this.equipmentEffects.levitate || this.equipmentEffects.fly,
+      this.equipmentEffects.damageScaleFlags,
+      random,
+    );
   }
 
   curePoison(): void {
@@ -1800,7 +1987,7 @@ export class PlayerController {
     }
   }
 
-  consumeFood(nutrition: number, itemId: number): boolean {
+  consumeFood(nutrition: number, itemId: number): SourceFoodConsumptionResult {
     if (nutrition > 0) {
       const result = sourcePositiveNutrition(
         this.foodLevel,
@@ -1809,20 +1996,40 @@ export class PlayerController {
         this.foodHealthBonus,
         nutrition,
       );
-      if (!result.accepted) return false;
+      if (!result.accepted) return { consumed: false };
       this.foodLevel = result.foodLevel;
       this.currentVitality = result.vitality;
       this.foodHealthBonus = result.foodHealthBonus;
-    } else if (itemId === 0xbd) {
-      this.currentVitality = Math.min(this.maximumVitality, this.currentVitality + Math.abs(nutrition));
-      this.intoxication = 0;
-    } else {
-      this.intoxication = Math.min(63, this.intoxication + Math.abs(nutrition));
+    } else if (itemId === 0xb8) {
+      const mushroom = sourceMushroomConsumption(
+        this.intelligence,
+        this.currentMana,
+        this.maximumMana,
+        this.spellEffects.get("hallucination") ?? 0,
+        this.random,
+      );
+      this.currentMana = mushroom.mana;
+      this.spellEffects.set("hallucination", mushroom.hallucinationDuration);
+      return { consumed: true, hallucinationDuration: mushroom.hallucinationDuration };
+    } else if (nutrition < -1 && nutrition > -0x7f) {
+      const alcohol = sourceAlcoholConsumption(
+        this.strength,
+        this.intoxication,
+        nutrition,
+        this.random,
+      );
+      this.intoxication = alcohol.intoxication;
+      if (alcohol.outcome === "healed") this.heal(2);
+      return {
+        consumed: true,
+        alcoholOutcome: alcohol.outcome,
+        intoxication: alcohol.intoxication,
+      };
     }
-    if (itemId === 0xb9 && (this.equipmentEffects.damageScaleFlags & 0x10) === 0) {
-      this.poisonStrength = Math.max(this.poisonStrength, Math.min(0x0f, Math.abs(nutrition)));
+    if (itemId === 0xb9) {
+      this.poisonStrength = sourcePoisonMushroomStrength(this.poisonStrength);
     }
-    return true;
+    return { consumed: true };
   }
 
   update(deltaSeconds: number): boolean {

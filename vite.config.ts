@@ -14,8 +14,15 @@ export default defineConfig({
   build: {
     rollupOptions: {
       output: {
-        manualChunks: {
-          three: ["three"],
+        manualChunks(id) {
+          if (id.includes("/node_modules/fflate/")) return "archive";
+          if (id.includes("/node_modules/three/")) return "three";
+          if (
+            id.endsWith("/src/uw/activation.ts") ||
+            id.endsWith("/src/uw/interaction.ts") ||
+            id.endsWith("/src/uw/objects.ts")
+          ) return "world";
+          return undefined;
         },
       },
     },

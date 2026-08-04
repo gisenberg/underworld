@@ -77,6 +77,7 @@ import {
   SOURCE_PLAYER_STATUS_TICK_SECONDS,
   type PlayerStatus,
   type SourceBedrollSleepResult,
+  type SourceFoodConsumptionResult,
 } from "./player";
 import {
   repairDifficultyIndex,
@@ -93,7 +94,7 @@ import {
   spellCastResult,
   type SpellDefinition,
 } from "./spells";
-import { sourceRandomMask, sourceRandomModulo, type SourceRandomFunction } from "./rng";
+import { sourceRandomInteger, sourceRandomMask, sourceRandomModulo, type SourceRandomFunction } from "./rng";
 
 export type InteractionMode = "default" | "talk" | "look" | "pickup" | "use" | "attack";
 export type PanelMode = "inventory" | "stats" | "runes";
@@ -134,17 +135,13 @@ type InventoryHit =
 
 export function sourceLockpickAttempt(
   pickLockSkill: number,
-  dexterity: number,
   lockHeight: number,
   random: () => number = Math.random,
-): "success" | "failure" | "break" {
-  const result = skillRoll(pickLockSkill + 1, lockHeight * 3, random);
-  if (lockHeight < 0x0e &&
-    (result === SkillRollResult.Success || result === SkillRollResult.CriticalSuccess)) return "success";
-  if (result !== SkillRollResult.CriticalFailure) return "failure";
-  const breakCheck = skillRoll(dexterity, 20, random);
-  return breakCheck === SkillRollResult.CriticalFailure || breakCheck === SkillRollResult.Failure
-    ? "break"
+): "success" | "failure" {
+  if (lockHeight === 0x0f || (lockHeight === 0x0e && pickLockSkill < 0x1f)) return "failure";
+  const result = skillRoll(pickLockSkill, lockHeight * 3, random);
+  return result === SkillRollResult.Success || result === SkillRollResult.CriticalSuccess
+    ? "success"
     : "failure";
 }
 
@@ -162,6 +159,10 @@ export function sourceReadableCutsceneNumber(object: LevelObject): number | unde
     : undefined;
 }
 
+export function sourceObjectCutsceneNumber(spell: DecodedObjectSpell): number | undefined {
+  return spell.kind === "special" && spell.major === 14 ? spell.minor : undefined;
+}
+
 export function isSourceKeyItemId(itemId: number): boolean {
   return itemId === 0x100 || (itemId >= 0x102 && itemId <= 0x10e);
 }
@@ -171,11 +172,13 @@ export function sourceExplicitKeyAction(
   lock: LevelObject | undefined,
   door: boolean,
   doorOpen: boolean,
-): "already-open" | "no-lock" | "wrong-key" | "unlock" | "unlock-open" | "lock" {
-  if (door && doorOpen) return "already-open";
+): "already-open" | "no-lock" | "wrong-key" | "unlock" | "lock" {
   if (!lock) return "no-lock";
-  if (door && (lock.specialLink & 0x3f) !== keyOwner) return "wrong-key";
-  if ((lock.flags & 1) !== 0) return door ? "unlock-open" : "unlock";
+  if ((lock.flags & 1) !== 0) {
+    return (lock.specialLink & 0x1ff) === keyOwner ? "unlock" : "wrong-key";
+  }
+  if (door && doorOpen) return "already-open";
+  if ((lock.specialLink & 0x1ff) !== keyOwner) return "wrong-key";
   return "lock";
 }
 
@@ -206,6 +209,19 @@ export function sourceHeadFoodEffect(
   if (itemId === 0x11b) return { nutrition: 64, stringIndex: 235 };
   if (itemId === 0x125) return { nutrition: 0, stringIndex: 229 };
   return undefined;
+}
+
+export function sourceFoodTasteStringIndex(
+  quality: number,
+  random: SourceRandomFunction = Math.random,
+): number {
+  const randomTaste = Math.floor(sourceRandomInteger(random) * 0x14 / 0x8000);
+  const taste = Math.min(4, (randomTaste + (Math.floor(quality) & 0x3f)) >> 4);
+  return 0xac + taste;
+}
+
+export function sourceHeldFoodStackAllowed(quantity: number): boolean {
+  return Math.max(1, Math.floor(quantity)) <= 1;
 }
 
 export function sourceInventorySlotCommand(
@@ -431,7 +447,7 @@ const SPELL_EFFECT_ICON = new Map<string, number>([
 ]);
 
 export interface InteractionCallbacks {
-  consumeFood(nutrition: number, itemId: number): boolean;
+  consumeFood(nutrition: number, itemId: number): SourceFoodConsumptionResult;
   lightChanged(brightness: number, monochrome?: boolean): void;
   worldChanged(): void;
   conversationChanged?(active: boolean): void;
@@ -466,7 +482,8 @@ export interface InteractionCallbacks {
   gateTravel?(levelIndex: number): void;
   showGrave?(stringLink: number): Promise<void>;
   showSourceStill?(cutsceneFileNumber: number, frameNumber: number): Promise<void>;
-  sleepWithBedroll?(): SourceBedrollSleepResult | "unsafe-terrain" | "enemies-nearby";
+  sleepWithBedroll?(sleepMethod?: 0 | 1): SourceBedrollSleepResult | "unsafe-terrain" | "enemies-nearby";
+  sleepFromAlcohol?(): SourceBedrollSleepResult;
   shakeScreen?(sourceTicks: number): void;
   tybalManaChanged?(mode: "enter" | "exit" | "destroy"): void;
   launchIntoVoid?(): void;
@@ -886,6 +903,46 @@ export function sourceDirectionStringOffset(
   return y <= 0 ? 4 : 0;
 }
 
+export function sourceWardDamage(
+  castingSkill: number,
+  random: SourceRandomFunction = Math.random,
+): number {
+  const casting = THREE.MathUtils.clamp(Math.floor(castingSkill), 0, 0xff);
+  return 3 + Math.floor(sourceRandomInteger(random) * casting / 0x8000);
+}
+
+export function configureSourceWardGraph(
+  ward: LevelObject,
+  trap: LevelObject,
+  tileX: number,
+  tileY: number,
+): void {
+  ward.itemId = 0x1a0;
+  ward.flags = 0;
+  ward.enchanted = true;
+  ward.doorDirection = true;
+  ward.quantityFlag = true;
+  ward.hidden = true;
+  ward.x = 3;
+  ward.y = 3;
+  ward.heading = 0;
+  ward.quality = tileX & 0x3f;
+  ward.owner = tileY & 0x3f;
+  ward.specialLink = trap.listIndex;
+  trap.itemId = 0x189;
+  trap.flags = 1;
+  trap.enchanted = false;
+  trap.doorDirection = true;
+  trap.quantityFlag = true;
+  trap.hidden = true;
+  trap.x = 3;
+  trap.y = 3;
+  trap.heading = 0;
+  trap.quality = 0x3f;
+  trap.owner = 0;
+  trap.specialLink = 0;
+}
+
 export function sourceShrineSkillIncrease(
   skillIndex: number,
   currentValue: number,
@@ -900,16 +957,26 @@ export function sourceShrineSkillIncrease(
     return { value: currentValue, improved: false };
   }
   let value = currentValue + 1;
-  if (governingAttribute !== 0) {
-    if (governingAttribute / 2 > value) value += 1;
-    if (value < governingAttribute) {
-      const ranges = [0x19, 0x28, 0x0a];
-      if (sourceRandomModulo(random, ranges[governingAttribute]!) < governingAttribute - value) {
-        value += 1;
-      }
+  if (governingAttribute !== 0 && Math.floor(attributeValue / 2) > value) value += 1;
+  if (value < attributeValue) {
+    const ranges = [0x19, 0x28, 0x0a];
+    if (sourceRandomModulo(random, ranges[governingAttribute]!) < attributeValue - value) {
+      value += 1;
     }
   }
   return { value: Math.min(30, value), improved: true };
+}
+
+export function sourceShrineGroupSkillCandidate(
+  baseSkill: number,
+  skillCount: number,
+  manaSkill: number,
+  random: SourceRandomFunction = Math.random,
+): number {
+  if (baseSkill === 7 && manaSkill < 8 && sourceRandomMask(random, 2) !== 0) return 7;
+  const count = Math.max(1, Math.floor(skillCount));
+  const offset = Math.floor(sourceRandomInteger(random) * count / 0x8000);
+  return baseSkill + Math.min(count - 1, offset);
 }
 
 export function sourceUw1DreamStage(
@@ -925,7 +992,7 @@ export function sourceUw1DreamStage(
     else if ((quest & 4) !== 0) stage = 2;
     else if ((quest & 8) !== 0) stage = 3;
   } else stage = 0;
-  if (stage === 0 && sourceRandomModulo(random, 4 + foodFactor * 4) === 0) {
+  if (stage < 0 && sourceRandomModulo(random, 4 + foodFactor * 4) === 0) {
     stage = 4 + sourceRandomModulo(random, 6);
     if ((quest & (1 << stage)) !== 0) stage = -1;
   }
@@ -1420,7 +1487,7 @@ export class InteractionController {
   }
 
   makeCamp(): void {
-    this.useBedroll();
+    this.useBedroll(false);
   }
 
   beginKeyboardAttack(strike: 0 | 1 | 2): boolean {
@@ -1714,10 +1781,13 @@ export class InteractionController {
   }
 
   advanceLightSourcesForSleep(result: SourceBedrollSleepResult): void {
-    let changed = this.burnEquippedLightSources(result.firstHours * 0xb4, 0);
-    if (result.secondHours > 0) {
-      changed = this.burnEquippedLightSources(result.secondHours * 0xb4, 0) || changed;
-    }
+    this.advanceLightSourcesForSleepPhase(result.firstHours);
+    this.advanceLightSourcesForSleepPhase(result.secondHours);
+  }
+
+  advanceLightSourcesForSleepPhase(hours: number): void {
+    if (hours <= 0) return;
+    const changed = this.burnEquippedLightSources(hours * 0xb4, 0);
     if (changed) {
       this.updateLightLevel();
       this.render();
@@ -2537,6 +2607,12 @@ export class InteractionController {
 
   private executeSourceObjectSpell(spell: DecodedObjectSpell): boolean {
     if (spell.kind === "special") {
+      const cutsceneNumber = sourceObjectCutsceneNumber(spell);
+      if (cutsceneNumber !== undefined) {
+        const cutscene = this.callbacks.playSourceCutscene?.(cutsceneNumber);
+        if (cutscene) void cutscene.catch((error: unknown) => console.error("Object cutscene failed", error));
+        return true;
+      }
       if (spell.major === 13 && spell.minor === 3) {
         if (this.activation.resetBullfrogPuzzle()) {
           this.show(this.assets.strings.get(1, 193));
@@ -3190,6 +3266,13 @@ export class InteractionController {
 
   private use(object: LevelObject): void {
     if (this.repairInProgress) return;
+    if (
+      object === this.inventory.hand && sourceHeadFoodEffect(object.itemId) &&
+      !sourceHeldFoodStackAllowed(inventoryObjectQuantity(object))
+    ) {
+      this.show(this.assets.strings.get(1, 0x77));
+      return;
+    }
     let notifyUse = true;
     let objectSpellHandled = false;
     let fallbackSpell: DecodedObjectSpell | undefined;
@@ -3275,7 +3358,7 @@ export class InteractionController {
       return;
     }
     if (object.itemId === 0x121) {
-      this.useBedroll();
+      this.useBedroll(true);
       return;
     }
     if (object.itemId === 0x122 && this.inventory.allObjects().includes(object)) {
@@ -3397,8 +3480,9 @@ export class InteractionController {
     this.render();
   }
 
-  private useBedroll(): void {
-    const result = this.callbacks.sleepWithBedroll?.();
+  private useBedroll(directBedrollUse = false): void {
+    const hasBedroll = this.inventory.allObjects().some((object) => object.itemId === 0x121);
+    const result = this.callbacks.sleepWithBedroll?.(directBedrollUse || hasBedroll ? 1 : 0);
     if (!result || result === "unsafe-terrain") {
       this.show(this.assets.strings.get(1, 0x14));
       return;
@@ -3412,6 +3496,7 @@ export class InteractionController {
       this.assets.strings.get(1, 0x10),
     ];
     if (!result.completed) {
+      if (result.interrupted) sleeping.push(this.assets.strings.get(1, 0x15));
       this.show(sleeping.join("\n"));
       return;
     }
@@ -3662,15 +3747,66 @@ export class InteractionController {
       this.show(this.assets.strings.get(1, 271));
       return;
     }
-    const ward = this.createConversationObject(0x1a0);
-    ward.flags = 0;
-    ward.enchanted = true;
-    ward.doorDirection = true;
-    ward.quantityFlag = true;
-    ward.quality = tileX;
-    ward.owner = tileY;
-    if (this.world.dropObjectAt(targetX, targetY, ward)) this.callbacks.worldChanged();
-    else releaseLevelObject(this.assets.level, ward);
+    let ward: LevelObject | undefined;
+    let trap: LevelObject;
+    try {
+      ward = this.createConversationObject(0x1a0);
+      trap = this.createConversationObject(0x189);
+    } catch {
+      if (ward) releaseLevelObject(this.assets.level, ward);
+      this.show(this.assets.strings.get(1, 271));
+      return;
+    }
+    configureSourceWardGraph(ward, trap, tileX, tileY);
+    if (
+      this.world.placeSourceTrapAt(trap, tileX, tileY) &&
+      this.world.placeSourceTrapAt(ward, tileX, tileY)
+    ) {
+      this.callbacks.worldChanged();
+    } else {
+      this.world.deleteObject(trap);
+      this.world.deleteObject(ward);
+    }
+  }
+
+  triggerWardForCritterAt(target: LevelObject, tileX: number, tileY: number): boolean {
+    const ward = this.assets.level.objects.find((object) =>
+      object.itemId === 0x1a0 &&
+      object.enchanted &&
+      object.doorDirection &&
+      object.quantityFlag &&
+      object.tileX === tileX &&
+      object.tileY === tileY &&
+      !this.world.isRemovedFromWorld(object));
+    if (!ward) return false;
+    const trap = this.assets.level.objectTable[ward.specialLink];
+    if (
+      trap &&
+      (trap.itemId !== 0x189 || (trap.quality !== 0x3f && trap.quality !== (target.itemId & 0x0f)))
+    ) return false;
+    const targetX = target.mobile?.homeX ?? target.tileX;
+    const targetY = target.mobile?.homeY ?? target.tileY;
+    const direction = sourceDirectionStringOffset(
+      Math.floor(this.camera.position.x),
+      Math.floor(-this.camera.position.z),
+      targetX,
+      targetY,
+    );
+    this.show(
+      this.assets.strings.get(1, 245) +
+      this.assets.strings.get(1, 36 + direction),
+    );
+    this.world.attackObject(
+      target,
+      sourceWardDamage(this.playerSkills[9] ?? 0, this.nextRandom),
+      undefined,
+      4,
+      false,
+    );
+    if (trap) this.world.deleteObject(trap);
+    this.world.deleteObject(ward);
+    this.callbacks.worldChanged();
+    return true;
   }
 
   private updateWards(): boolean {
@@ -3679,28 +3815,13 @@ export class InteractionController {
       object.enchanted &&
       object.doorDirection &&
       object.quantityFlag &&
-      !object.hidden &&
       !this.world.isRemovedFromWorld(object));
     for (const ward of wards) {
-      const worldX = ward.tileX + (ward.x + 0.5) / 8;
-      const mapY = ward.tileY + (ward.y + 0.5) / 8;
+      const worldX = ward.tileX + (ward.x + 1) / 8;
+      const mapY = ward.tileY + (ward.y + 1) / 8;
       const target = this.world.critterNear(worldX, mapY, 0.5);
       if (!target) continue;
-      const direction = sourceDirectionStringOffset(
-        Math.floor(this.camera.position.x),
-        Math.floor(-this.camera.position.z),
-        target.tileX,
-        target.tileY,
-      );
-      this.show(
-        this.assets.strings.get(1, 245) +
-        this.assets.strings.get(1, 36 + direction),
-      );
-      const casting = Math.max(1, this.playerSkills[9] ?? 0);
-      this.world.attackObject(target, 3 + sourceRandomModulo(this.nextRandom, casting));
-      this.world.deleteObject(ward);
-      this.callbacks.worldChanged();
-      return true;
+      if (this.triggerWardForCritterAt(target, ward.tileX, ward.tileY)) return true;
     }
     return false;
   }
@@ -3777,9 +3898,9 @@ export class InteractionController {
     }
     this.spendShrineTrainingPoint();
     this.show(
-      this.assets.strings.get(1, 26) + " " +
+      this.assets.strings.get(1, 26) +
       this.assets.strings.get(1, 28) +
-      this.assets.strings.get(2, 31 + skillIndex),
+      this.assets.strings.get(2, 31 + skillIndex) + ".",
     );
     this.render();
   }
@@ -3827,10 +3948,13 @@ export class InteractionController {
       return;
     }
     if (mantra === 1) {
-      if (!this.gotKeyOfTruth) {
-        const key = this.createConversationObject(0xe1);
-        if (this.inventory.pickupWorld(key) === "picked-up") this.gotKeyOfTruth = true;
+      if (this.gotKeyOfTruth) return;
+      const key = this.createConversationObject(0xe1);
+      if (this.inventory.pickupWorld(key) !== "picked-up") {
+        releaseLevelObject(this.assets.level, key);
+        return;
       }
+      this.gotKeyOfTruth = true;
       this.show(this.assets.strings.get(1, 30));
       this.render();
       return;
@@ -3846,31 +3970,71 @@ export class InteractionController {
       return;
     }
     const improved: number[] = [];
-    for (let attempt = 0; attempt < group.attempts; attempt += 1) {
-      const skill = group.base + sourceRandomModulo(this.nextRandom, group.count);
-      if (this.improveShrineSkill(skill)) improved.push(skill);
-    }
-    if (improved.length === 0) {
-      this.show(this.assets.strings.get(1, 24));
-      return;
+    let attemptsRemaining = group.count;
+    let improvementsRemaining = group.attempts;
+    while (attemptsRemaining > 0 && improvementsRemaining > 0) {
+      const skill = sourceShrineGroupSkillCandidate(
+        group.base,
+        group.count,
+        this.playerSkills[7] ?? 0,
+        this.nextRandom,
+      );
+      if (this.improveShrineSkill(skill)) {
+        improved.push(skill);
+        improvementsRemaining -= 1;
+      }
+      attemptsRemaining -= 1;
     }
     this.spendShrineTrainingPoint();
+    if (improved.length === 0) {
+      this.show(this.assets.strings.get(1, 30));
+      return;
+    }
     const names = improved.map((skill) => this.assets.strings.get(2, 31 + skill).trim());
     const list = names.length === 1
       ? names[0]!
       : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
-    this.show(`${this.assets.strings.get(1, 29)}${list}`);
+    this.show(`${this.assets.strings.get(1, 29)}${list}.`);
     this.render();
   }
 
   private consumeSpecialFood(object: LevelObject, nutrition: number, stringIndex: number): void {
-    if (!this.callbacks.consumeFood(nutrition, object.itemId)) {
+    if (
+      object === this.inventory.hand &&
+      !sourceHeldFoodStackAllowed(inventoryObjectQuantity(object))
+    ) {
+      this.show(this.assets.strings.get(1, 0x77));
+      return;
+    }
+    const result = this.callbacks.consumeFood(nutrition, object.itemId);
+    if (!result.consumed) {
       this.show(this.assets.strings.get(1, 126));
       return;
     }
     this.show(this.assets.strings.get(1, stringIndex));
+    this.applySourceFoodConsumption(result);
     this.inventory.consume(object);
     this.render();
+  }
+
+  private applySourceFoodConsumption(result: SourceFoodConsumptionResult): void {
+    if (result.hallucinationDuration !== undefined) {
+      this.activeSpellEffects.set("hallucination", result.hallucinationDuration);
+      this.callbacks.applyPlayerSpellEffect?.("hallucination", result.hallucinationDuration);
+    }
+    if (result.alcoholOutcome === "shaken") {
+      this.callbacks.shakeScreen?.(Math.floor((result.intoxication ?? 0) / 6));
+    } else if (result.alcoholOutcome === "healed") {
+      this.show(this.assets.strings.get(1, 0xf2));
+    } else if (result.alcoholOutcome === "collapse") {
+      this.show(this.assets.strings.get(1, 0xf1));
+      const sleep = this.callbacks.sleepFromAlcohol?.();
+      if (sleep && sleep.vitality > 0) {
+        if (sleep.interrupted) this.show(this.assets.strings.get(1, 0x15));
+        this.show(this.assets.strings.get(1, 0xf3));
+        this.callbacks.shakeScreen?.(0x0a + Math.floor(sleep.intoxication / 6));
+      }
+    }
   }
 
   private useSpikeOn(spike: LevelObject, target: LevelObject): void {
@@ -3889,7 +4053,7 @@ export class InteractionController {
     this.callbacks.worldChanged();
   }
 
-  private useLockpickOn(lockpick: LevelObject, target: LevelObject): void {
+  private useLockpickOn(_lockpick: LevelObject, target: LevelObject): void {
     const door = target.itemId >= 0x140 && target.itemId <= 0x14f;
     if (door && this.world.isDoorOpen(target)) {
       this.show(this.assets.strings.get(1, 6));
@@ -3906,22 +4070,14 @@ export class InteractionController {
     }
     const result = sourceLockpickAttempt(
       this.playerSkills[16] ?? 0,
-      this.playerDexterity,
       lock.z,
       this.nextRandom,
     );
     if (result === "success") {
       this.activation.unlockWithSpell(target);
-      if (door) this.activation.useObject(target, undefined, this.inventory.allObjects(), false);
       this.callbacks.playSound?.(0x13);
       this.show(this.assets.strings.get(1, 121));
       this.callbacks.worldChanged();
-      return;
-    }
-    if (result === "break") {
-      this.inventory.consume(lockpick);
-      this.show("You broke your pick.");
-      this.render();
       return;
     }
     this.show(this.assets.strings.get(1, 120));
@@ -3954,9 +4110,6 @@ export class InteractionController {
       this.show(this.assets.strings.get(1, 4));
     } else {
       this.activation.unlockWithSpell(target);
-      if (action === "unlock-open") {
-        this.activation.useObject(target, undefined, this.inventory.allObjects(), false);
-      }
       this.show(this.assets.strings.get(1, 5));
     }
     this.callbacks.worldChanged();
@@ -4501,7 +4654,8 @@ export class InteractionController {
       return;
     }
     const nutrition = this.assets.specificObjectProperties.food[object.itemId - 0xb0]?.nutrition ?? 0;
-    if (!this.callbacks.consumeFood(nutrition, object.itemId)) {
+    const result = this.callbacks.consumeFood(nutrition, object.itemId);
+    if (!result.consumed) {
       this.show(this.assets.strings.get(1, 126));
       return;
     }
@@ -4511,19 +4665,10 @@ export class InteractionController {
     else if (object.itemId === 0xbd) this.show(this.assets.strings.get(1, 237));
     else if (object.itemId === 0xbe) this.show(this.assets.strings.get(1, 238));
     else {
-      const qualityIndex = object.quality === 0
-        ? 0
-        : object.quality < 15
-          ? 1
-          : object.quality < 32
-            ? 2
-            : object.quality < 40
-              ? 3
-              : object.quality < 48
-                ? 4
-                : 5;
-      this.show(`That ${objectNoun(this.assets.strings, object.itemId)}${this.assets.strings.get(1, 172 + qualityIndex)}`);
+      const tasteString = sourceFoodTasteStringIndex(object.quality, this.nextRandom);
+      this.show(`That ${objectNoun(this.assets.strings, object.itemId)}${this.assets.strings.get(1, tasteString)}`);
     }
+    this.applySourceFoodConsumption(result);
     if (!this.inventory.consume(object)) this.world.deleteObject(object);
     this.render();
   }
