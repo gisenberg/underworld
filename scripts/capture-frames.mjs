@@ -273,6 +273,11 @@ async function main() {
         `&pose=${pose.worldX},${pose.mapY},${pose.yaw},${pose.pitch}`;
       await page.goto(url, { waitUntil: "load" });
       await page.waitForFunction(() => window.uwSourceFrameCapture !== undefined, { timeout: 180000 });
+      // The game starts unlit: profile 0 blacks out almost the whole viewport
+      // beyond three tiles, which makes captured images unreadable and lets
+      // flat fill replace most textured surfaces. Capturing at the brightest
+      // profile keeps every buffer meaningful for texture diagnostics.
+      await page.evaluate(() => window.uwSourceFrameCapture.setLightProfile(7));
       loadedLevel = level;
     };
 

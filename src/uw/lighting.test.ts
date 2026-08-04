@@ -9,9 +9,7 @@ import {
   injectSourceTerrainTextureInterpolation,
   parsePaletteLighting,
   sourceObjectShadeLevel,
-  sourceRasterFixedStep,
   sourceRendererSquareRoot,
-  sourceClipTerrainPolygon,
   sourceStaticObjectCoordinates,
   sourceTerrainIndexAndShade,
   sourceTerrainSurfaceShade,
@@ -21,7 +19,6 @@ import {
   sourceTerrainTexelAddress,
   sourceIndexProgramInputs,
   sourceTerrainVertexShadeLevel,
-  sourceTerrainUsesPerspective,
   sourcePaletteIndexTexture,
   sourceReducedPaletteIndexTexture,
   sourceTileDistanceBand,
@@ -116,60 +113,31 @@ describe("UW1 palette lighting", () => {
     expect(attached.flipY).toBe(true);
   });
 
-  it("keeps floors stable while using the software-polygon raster for affine walls", () => {
+  it("interpolates terrain UVs perspective-correct and samples the source ramp", () => {
     const shader = {
       vertexShader: "void main() {\n#include <project_vertex>\n}",
       fragmentShader: "void main() {}",
     };
     injectSourceTerrainTextureInterpolation(shader);
-    expect(shader.vertexShader).toContain("sourceAffineUvTimesClipW = vMapUv * gl_Position.w");
-    expect(shader.vertexShader).toContain("attribute float sourceRasterPolygon");
-    expect(shader.fragmentShader).toContain("floor(sourceRasterFace + 0.5) * 64.0");
-    expect(shader.fragmentShader).toContain("sourceAffineUvTimesClipW / sourceAffineClipW");
-    expect(shader.fragmentShader).toContain("sourceTerrainRasterModes");
-    expect(shader.fragmentShader).toContain("perspective > 0.5 ? perspectiveUv");
-    expect(shader.fragmentShader).toContain("sourceWallRasterUv(mappedUv)");
-    expect(shader.fragmentShader).toContain("sourceTerrainView");
-    expect(shader.fragmentShader).toContain("112.0 - gl_FragCoord.y");
-    expect(shader.fragmentShader).not.toContain("centreDelta");
-    expect(shader.fragmentShader).not.toContain("mappedUv.x = 1.0 - mappedUv.x");
-    expect(shader.fragmentShader).not.toContain("sourceTerrainFloorUv");
-    // The row mirror now happens once, inside the texel addressing step.
+    expect(shader.vertexShader).toContain("sourceRasterTile = sourceTile");
+    expect(shader.vertexShader).toContain("sourceRasterFace = sourceFace");
+    // The software polygon reconstruction and the screen-affine path are gone:
+    // every terrain surface interpolates its UVs perspective-correct and only
+    // the texel addressing reproduces the source fixed-point ramp.
+    expect(shader.fragmentShader).not.toContain("sourceWallRasterUv");
+    expect(shader.fragmentShader).not.toContain("sourceAffineUvTimesClipW");
+    expect(shader.fragmentShader).not.toContain("sourceTerrainRasterModes");
+    expect(shader.fragmentShader).not.toContain("sourceTerrainView");
     expect(shader.fragmentShader).not.toContain("mappedUv.y = 1.0 - mappedUv.y");
     expect(shader.fragmentShader).not.toContain("(mappedUv * (textureSize - 1.0) + 0.5)");
     expect(shader.fragmentShader).toContain(
-      "vec2 textureUnits = sourceTerrainFixedPointUnits(sourceRasterFace < 0.5 ? 32.0 : 64.0)",
-    );
-    expect(shader.fragmentShader).toContain(
       "return vec2(size * 256.0 - 1.0, size * size - 1.0);",
-    );
-    expect(shader.fragmentShader).toContain("uvsA[0] = vec2(0.0, 1.0)");
-    expect(shader.fragmentShader).toContain("sourceWallClipPlane");
-    expect(shader.fragmentShader).toContain("sourceTerrainCameraShade(cameraPosition)");
-    expect(shader.fragmentShader).toContain("sourceWallClipValue(previous.w, current.w, amount, 1.0)");
-    expect(shader.fragmentShader).toContain("verticesA[index].w");
-    expect(shader.fragmentShader).toContain("uniform mat4 sourceTerrainView");
-    expect(shader.fragmentShader).toContain(
-      "sourceRasterPolygonValid > 0.5 && sourceRasterFace > 0.5 && perspective < 0.5",
-    );
-    expect(shader.fragmentShader).toContain("mappedUv = sourceWallRasterUv(mappedUv)");
-    expect(shader.fragmentShader).toContain("float polygonMode = floor(sourceRasterPolygonValid + 0.5)");
-    expect(shader.fragmentShader).toContain("countA = 3");
-    expect(shader.fragmentShader).toContain("float firstRow = floor(firstPoint.y + 65.0 / 65536.0)");
-    expect(shader.fragmentShader).toContain("float leftPixel = floor(left.x + 65.0 / 65536.0)");
-    expect(shader.fragmentShader).toContain("sourceRasterFixedStep(firstPoint.x, secondPoint.x, rowCount, 1.0)");
-    expect(shader.fragmentShader).toContain(
-      "sourceRasterFixedStepUv(left.yz, right.yz, span, textureUnits)",
     );
     expect(shader.fragmentShader).toContain(
       "vec2 range = sourceTerrainFixedPointUnits(size) / vec2(256.0, size);",
     );
     expect(shader.fragmentShader).toContain("vec2 texel = mod(floor(unitUv * range), size);");
-    expect(shader.fragmentShader).toContain("sourceTerrainWallShade = right.w");
-    expect(shader.fragmentShader).toContain("201.890625");
-    expect(shader.fragmentShader).toContain("-127.98828125");
-    expect(shader.fragmentShader).toContain("-195.28125");
-    expect(shader.fragmentShader).toContain("sourceTerrainRendererSquareRoot");
+    expect(shader.fragmentShader).toContain("sourceRasterFace < 0.5 ? 32.0 : 64.0");
   });
 
   it("distinguishes every program input the source index material can change", () => {
@@ -196,26 +164,6 @@ describe("UW1 palette lighting", () => {
     expect(sourceIndexProgramInputs(material, null)).not.toBe(withMap);
   });
 
-  it("clips terrain UVs at the source frustum before raster interpolation", () => {
-    const clipped = sourceClipTerrainPolygon([
-      { x: 0.5, y: -0.5, z: -1.5, u: 0, v: 1, shade: 6 },
-      { x: 1.5, y: -0.5, z: -0.5, u: 1, v: 1, shade: 10 },
-      { x: 1.5, y: 0.5, z: -0.5, u: 1, v: 0, shade: 10 },
-      { x: 0.5, y: 0.5, z: -1.5, u: 0, v: 0, shade: 6 },
-    ]);
-
-    expect(clipped).toHaveLength(4);
-    expect(clipped[1]).toMatchObject({ x: 1, z: -1, u: 0.5, v: 1, shade: 8 });
-    expect(clipped[2]).toMatchObject({ x: 1, z: -1, u: 0.5, v: 0, shade: 8 });
-  });
-
-  it("truncates signed 16.16 raster increments before repeated addition", () => {
-    expect(sourceRasterFixedStep(0, 1, 10, 63)).toBe(412876 / (63 * 65536));
-    expect(sourceRasterFixedStep(1, 0, 10, 63)).toBe(-412876 / (63 * 65536));
-    expect(sourceRasterFixedStep(12.25, 40.75, 7)).toBe(266825 / 65536);
-    expect(sourceRasterFixedStep(1, 2, 0)).toBe(0);
-  });
-
   it("carries the source fixed-point ranges for each texture axis", () => {
     // U is 8.8 fixed point and V is pre-scaled by the texture width, so the
     // corner values are one unit below the texture size on both axes.
@@ -234,11 +182,6 @@ describe("UW1 palette lighting", () => {
     expect(sourceTerrainTexelAddress(0.5, 64, "u")).toBe(31);
     expect(sourceTerrainTexelAddress(0.5, 32, "u")).toBe(15);
     expect(sourceTerrainTexelAddress(0.5, 32, "v")).toBe(15);
-    // Wall geometry repeats vertically, so the address wraps instead of
-    // clamping: the first row of the next repeat is row zero again.
-    expect(sourceTerrainTexelAddress(1, 64, "v")).toBe(63);
-    expect(sourceTerrainTexelAddress(2, 64, "v")).toBe(63);
-    expect(sourceTerrainTexelAddress(1.5, 64, "v")).toBe(31);
   });
 
   it("gives every texel an equal share of the polygon", () => {
@@ -294,10 +237,4 @@ describe("UW1 palette lighting", () => {
     expect(sourceReducedPaletteIndexTexture(full)).toBe(reducedIndices);
   });
 
-  it("matches the software rasterizer's adaptive perspective branch", () => {
-    expect(sourceTerrainUsesPerspective([384, 640, 384, 640], [-100, 100, 100, -100])).toBe(false);
-    expect(sourceTerrainUsesPerspective([128, 384, 128, 384], [-100, 100, 100, -100])).toBe(true);
-    expect(sourceTerrainUsesPerspective([-1, 255, -1, 255], [-100, 100, 100, -100])).toBe(true);
-    expect(sourceTerrainUsesPerspective([128, 384, 128, 384], [42, 42, 42, 42])).toBe(true);
-  });
 });

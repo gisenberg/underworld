@@ -1430,7 +1430,12 @@ async function start(): Promise<void> {
       setPose: (worldX, mapY, yaw, pitch = 0) => {
         player.setPose(worldX, mapY, yaw, pitch);
       },
-      setLightProfile: (profile) => { paletteLighting.setLightProfile(profile); },
+      setLightProfile: (profile) => {
+        paletteLighting.setLightProfile(profile);
+        // readFrame reports the dataset value, so record the override here or
+        // every capture claims the ambient profile it did not use.
+        view.dataset.lightProfile = String(profile);
+      },
       saveNative: (slot) => {
         // Reuses the ordinary save path, which also persists the DOS-format
         // archive under nativeSaveStorageKey. The frame oracle reads it from

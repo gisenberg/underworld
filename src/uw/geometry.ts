@@ -18,15 +18,6 @@ interface Bucket {
   sourceTiles: number[];
   sourceFaces: number[];
   sourceCeilings: number[];
-  sourceWallEndpoints: number[];
-  sourceWallHeights: number[];
-  sourceRasterPolygons: number[];
-}
-
-interface WallRasterQuad {
-  endpoints: [x0: number, mapY0: number, x1: number, mapY1: number];
-  heights: [bottom0: number, bottom1: number, top1: number, top0: number];
-  polygonMode?: number;
 }
 
 export interface LevelMeshes {
@@ -43,9 +34,6 @@ function bucketFor(buckets: Map<string, Bucket>, key: string): Bucket {
       sourceTiles: [],
       sourceFaces: [],
       sourceCeilings: [],
-      sourceWallEndpoints: [],
-      sourceWallHeights: [],
-      sourceRasterPolygons: [],
     };
     buckets.set(key, bucket);
   }
@@ -63,7 +51,6 @@ function appendTriangle(
   tileX: number,
   tileY: number,
   sourceFace = 0,
-  wallRasterQuad?: WallRasterQuad,
   sourceCeiling = 0,
 ): void {
   for (const [x, mapY, height] of [a, b, c]) {
@@ -73,12 +60,6 @@ function appendTriangle(
   bucket.sourceTiles.push(tileX, tileY, tileX, tileY, tileX, tileY);
   bucket.sourceFaces.push(sourceFace, sourceFace, sourceFace);
   bucket.sourceCeilings.push(sourceCeiling, sourceCeiling, sourceCeiling);
-  const endpoints = wallRasterQuad?.endpoints ?? [0, 0, 0, 0];
-  const heights = wallRasterQuad?.heights ?? [0, 0, 0, 0];
-  bucket.sourceWallEndpoints.push(...endpoints, ...endpoints, ...endpoints);
-  bucket.sourceWallHeights.push(...heights, ...heights, ...heights);
-  const sourceRasterPolygon = wallRasterQuad ? wallRasterQuad.polygonMode ?? 1 : 0;
-  bucket.sourceRasterPolygons.push(sourceRasterPolygon, sourceRasterPolygon, sourceRasterPolygon);
 }
 
 function appendQuad(
@@ -94,11 +75,10 @@ function appendQuad(
   tileX = 0,
   tileY = 0,
   sourceFace = 0,
-  wallRasterQuad?: WallRasterQuad,
   sourceCeiling = 0,
 ): void {
-  appendTriangle(bucket, a, b, c, uvA, uvB, uvC, tileX, tileY, sourceFace, wallRasterQuad, sourceCeiling);
-  appendTriangle(bucket, a, c, d, uvA, uvC, uvD, tileX, tileY, sourceFace, wallRasterQuad, sourceCeiling);
+  appendTriangle(bucket, a, b, c, uvA, uvB, uvC, tileX, tileY, sourceFace, sourceCeiling);
+  appendTriangle(bucket, a, c, d, uvA, uvC, uvD, tileX, tileY, sourceFace, sourceCeiling);
 }
 
 function edge(tile: Tile, side: Side, x: number, y: number): [Point, Point] {
@@ -177,32 +157,23 @@ function appendWall(
   tileY: number,
   sourceFace: number,
 ): void {
-  const vA = (CEILING_HEIGHT - bottomA[2]) / 32;
-  const vB = (CEILING_HEIGHT - bottomB[2]) / 32;
-  const vTopB = (CEILING_HEIGHT - topB) / 32;
-  const vTopA = (CEILING_HEIGHT - topA) / 32;
+  // Commands 0x34 and 0x36 give every polygon corner a texture coordinate of
+  // either zero or one fixed-point unit below the texture size, so a submitted
+  // wall polygon carries exactly one complete texture regardless of its world
+  // height. V runs from zero at the top edge to one at the bottom edge.
   appendQuad(
     bucket,
     bottomA,
     bottomB,
     [bottomB[0], bottomB[1], topB],
     [bottomA[0], bottomA[1], topA],
-    [0, vA],
-    [1, vB],
-    [1, vTopB],
-    [0, vTopA],
+    [0, 1],
+    [1, 1],
+    [1, 0],
+    [0, 0],
     tileX,
     tileY,
     sourceFace,
-    {
-      endpoints: [bottomA[0], bottomA[1], bottomB[0], bottomB[1]],
-      heights: [
-        bottomA[2] * HEIGHT_SCALE,
-        bottomB[2] * HEIGHT_SCALE,
-        topB * HEIGHT_SCALE,
-        topA * HEIGHT_SCALE,
-      ],
-    },
   );
 }
 
@@ -215,15 +186,6 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
   const se: Point = [x + 1, y, h];
   const ne: Point = [x + 1, y + 1, h];
   const nw: Point = [x, y + 1, h];
-  const ceilingRasterQuad: WallRasterQuad = {
-    endpoints: [x, y, x + 1, y + 1],
-    heights: [
-      CEILING_HEIGHT * HEIGHT_SCALE,
-      CEILING_HEIGHT * HEIGHT_SCALE,
-      CEILING_HEIGHT * HEIGHT_SCALE,
-      CEILING_HEIGHT * HEIGHT_SCALE,
-    ],
-  };
 
   if (tile.type === TileType.SlopeN) {
     ne[2] = nw[2] = hs;
@@ -235,20 +197,8 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
     sw[2] = nw[2] = hs;
   }
 
-  const floorRasterQuad: WallRasterQuad = {
-    endpoints: [x, y, x + 1, y + 1],
-    heights: [
-      sw[2] * HEIGHT_SCALE,
-      se[2] * HEIGHT_SCALE,
-      ne[2] * HEIGHT_SCALE,
-      nw[2] * HEIGHT_SCALE,
-    ],
-  };
-
   if (tile.type === TileType.DiagonalSE) {
-    floorRasterQuad.polygonMode = 2;
-    ceilingRasterQuad.polygonMode = 2;
-    appendTriangle(floor, sw, se, ne, [0, 0], [1, 0], [1, 1], x, y, 0, floorRasterQuad);
+    appendTriangle(floor, sw, se, ne, [0, 0], [1, 0], [1, 1], x, y, 0);
     appendTriangle(
       ceiling,
       [x, y, CEILING_HEIGHT],
@@ -260,13 +210,10 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
       x,
       y,
       0,
-      ceilingRasterQuad,
       1,
     );
   } else if (tile.type === TileType.DiagonalSW) {
-    floorRasterQuad.polygonMode = 3;
-    ceilingRasterQuad.polygonMode = 3;
-    appendTriangle(floor, sw, se, nw, [0, 0], [1, 0], [0, 1], x, y, 0, floorRasterQuad);
+    appendTriangle(floor, sw, se, nw, [0, 0], [1, 0], [0, 1], x, y, 0);
     appendTriangle(
       ceiling,
       [x, y, CEILING_HEIGHT],
@@ -278,13 +225,10 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
       x,
       y,
       0,
-      ceilingRasterQuad,
       1,
     );
   } else if (tile.type === TileType.DiagonalNW) {
-    floorRasterQuad.polygonMode = 4;
-    ceilingRasterQuad.polygonMode = 4;
-    appendTriangle(floor, sw, ne, nw, [0, 0], [1, 1], [0, 1], x, y, 0, floorRasterQuad);
+    appendTriangle(floor, sw, ne, nw, [0, 0], [1, 1], [0, 1], x, y, 0);
     appendTriangle(
       ceiling,
       [x, y, CEILING_HEIGHT],
@@ -296,13 +240,10 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
       x,
       y,
       0,
-      ceilingRasterQuad,
       1,
     );
   } else if (tile.type === TileType.DiagonalNE) {
-    floorRasterQuad.polygonMode = 5;
-    ceilingRasterQuad.polygonMode = 5;
-    appendTriangle(floor, nw, se, ne, [0, 1], [1, 0], [1, 1], x, y, 0, floorRasterQuad);
+    appendTriangle(floor, nw, se, ne, [0, 1], [1, 0], [1, 1], x, y, 0);
     appendTriangle(
       ceiling,
       [x, y + 1, CEILING_HEIGHT],
@@ -314,7 +255,6 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
       x,
       y,
       0,
-      ceilingRasterQuad,
       1,
     );
   } else {
@@ -331,7 +271,6 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
       x,
       y,
       0,
-      floorRasterQuad,
     );
     appendQuad(
       ceiling,
@@ -346,7 +285,6 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
       x,
       y,
       0,
-      ceilingRasterQuad,
       1,
     );
   }
@@ -463,18 +401,6 @@ export function buildLevelMeshes(
     geometry.setAttribute(
       "sourceCeiling",
       new THREE.Float32BufferAttribute(bucket.sourceCeilings, 1),
-    );
-    geometry.setAttribute(
-      "sourceWallEndpoints",
-      new THREE.Float32BufferAttribute(bucket.sourceWallEndpoints, 4),
-    );
-    geometry.setAttribute(
-      "sourceWallHeights",
-      new THREE.Float32BufferAttribute(bucket.sourceWallHeights, 4),
-    );
-    geometry.setAttribute(
-      "sourceRasterPolygon",
-      new THREE.Float32BufferAttribute(bucket.sourceRasterPolygons, 1),
     );
     geometry.computeBoundingSphere();
     const material = new THREE.MeshBasicMaterial({

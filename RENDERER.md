@@ -13,6 +13,12 @@ The open, undiagnosed rendering defects are tracked separately in [`docs/RENDERI
 The command stream that draws textured terrain polygons has now been decoded from the UW1 executable, and the browser renderer's texel addressing has been corrected to match it.
 See [Decoded source behavior](#decoded-source-behavior) for the trace and [Texel addressing](#1-texel-addressing-now-follows-the-source-ramp) for the defect it exposed.
 
+The texture shearing and shifting complaint has since been diagnosed and fixed.
+The renderer carried two contradictory wall texture mappings: the geometry path repeated the wall texture every 32 height units, reaching four vertical repeats on a full-height wall, while the software polygon reconstruction assigned one complete texture per wall polygon as the decoded corner codes require.
+`sourceTerrainUsesPerspective` flipped each tile face between the two mappings every frame as the camera moved, so a pitch or position change could halve or quadruple the apparent brick size of a wall mid-motion.
+The fix gives wall geometry the source-correct single-texture UVs and removes the per-fragment software polygon reconstruction, the screen-affine path, and the per-tile raster-mode flip entirely; every terrain surface now interpolates its UVs perspective-correct and only the texel addressing reproduces the source fixed-point ramp.
+Lit stills and motion sequences captured through `scripts/capture-motion.mjs` confirm the wall texture scale no longer changes with camera pose, but the result has not been checked against a native capture.
+
 The previous handoff's leading theory - that the unresolved routine at `cs:[bx+6960h]` explained the floor phase mismatch - was wrong on two counts, and both are now closed.
 That routine is a texture unpacker, and the command that reaches it is `0x3A`, not `0x36`.
 
@@ -25,8 +31,8 @@ The motion defect should be treated as improved but not confirmed resolved until
 
 The relevant renderer code is concentrated in:
 
-- [`src/uw/geometry.ts`](src/uw/geometry.ts), which builds terrain geometry, source UVs, face identifiers, tile identifiers, and wall-raster metadata.
-- [`src/uw/lighting.ts`](src/uw/lighting.ts), which performs indexed-color rendering, source palette lighting, visibility rejection, wall raster emulation, full/reduced/flat texture selection, and source shade selection.
+- [`src/uw/geometry.ts`](src/uw/geometry.ts), which builds terrain geometry, source UVs, face identifiers, and tile identifiers.
+- [`src/uw/lighting.ts`](src/uw/lighting.ts), which performs indexed-color rendering, source palette lighting, visibility rejection, full/reduced/flat texture selection, and source shade selection.
 - [`src/uw/rendering.ts`](src/uw/rendering.ts), which contains the decoded native matrix and projection scales.
 - [`src/uw/visibility.ts`](src/uw/visibility.ts), which reconstructs source tile submission and cardinal-view overlap behavior.
 - [`src/uw/objects.ts`](src/uw/objects.ts), which contains door and object placement.
@@ -145,22 +151,11 @@ vec2 texel = mod(floor(unitUv * range), size);
 This is a genuine one-texel phase error that was present across the middle of every terrain surface.
 
 It did not resolve the user's reported symptoms, and the first version of it introduced a regression.
-That version clamped the unit coordinate to 0 through 1, which broke walls: `appendWall` derives V from `(128 - floorHeight) / 32`, reaching 4.0 on a full-height wall because the texture repeats vertically, and clamping collapsed every repeat past the first into the final texel row.
-The address now wraps, which is why `mod` appears above.
-Anything else that assumes terrain UVs lie within 0 through 1 is suspect for the same reason.
+That version clamped the unit coordinate to 0 through 1, which at the time broke walls, because `appendWall` then derived V from `(128 - floorHeight) / 32` and reached 4.0 on a full-height wall.
+That wall V range has since been found to contradict the decoded corner codes, which assign one complete texture per submitted wall polygon, and `appendWall` now emits unit-square UVs; the sample address still wraps through `mod` purely to absorb interpolation error at the far corner.
 
-The same decoding corrected the fixed-point interpolation granularity in the wall raster path.
-It previously carried 31 or 63 units per full texture axis; it now carries the source's `size * 256 - 1` for U and `size * size - 1` for V, which is roughly 260 times finer and matches the accumulators the span loop actually uses.
-
-The floor path still deliberately uses Three.js perspective-correct interpolation.
-It must not be routed through `sourceWallRasterUv` merely to make the source paths look uniform.
-That experiment caused the clearest curved and moving floor-texture regression and was reverted.
-
-The software polygon mapper is still selected only when all of these hold:
-
-```glsl
-sourceRasterPolygonValid > 0.5 && sourceRasterFace > 0.5 && perspective < 0.5
-```
+Every terrain surface now uses Three.js perspective-correct interpolation.
+The per-fragment software polygon reconstruction (`sourceWallRasterUv`), the screen-affine path, and the per-tile raster-mode selection have been removed: the reconstruction rebuilt and clipped the wall quad inside the fragment shader independently of how the hardware rasterizes the two triangles, so any disagreement between the two appeared as shear within a face, and the mode flip made the two contradictory wall mappings swap mid-motion.
 
 ### 2. Projection is closer, but exact raster alignment still needs an oracle
 
@@ -269,6 +264,12 @@ The renderer exposes this through `PaletteLightingRenderer.readSourceFrameBuffer
 The hook is only installed when that parameter is present, so ordinary play carries no cost.
 It also exposes `saveNative`, which writes a DOS-format save for the current pose so the same state can be loaded into the original executable.
 
+### Lit motion capture
+
+`scripts/capture-motion.mjs`, run with `npm run motion`, produces what the frame oracle cannot: watchable evidence.
+It screenshots the raw viewport at the brightest light profile for six documented poses and three motion sequences, upscales the stills with a point filter, and assembles each sequence into an animated GIF.
+The frame oracle itself also captures at the brightest profile now, since profile 0 blacked out almost the whole viewport and let flat fill replace most textured surfaces.
+
 ### Native save export
 
 `scripts/export-native-save.mjs` poses the browser build, saves through the ordinary save path, and unpacks the resulting DOS archive into a `SAVE<n>` directory:
@@ -299,6 +300,7 @@ They run in the ordinary test suite and assert that:
 - Palette indices are retained through an indexed render target before palette and lighting lookup.
 - Equal RGB colors with different palette indices remain distinct because `LIGHT.DAT` can map them differently.
 - Polygon corner texture coordinates are zero or one fixed-point unit below the texture size, and the addressed texel is the truncation of that ramp.
+- A submitted wall polygon therefore carries exactly one complete texture regardless of its world height; the wall texture does not repeat vertically with height.
 - U carries a 1/256 texel unit; V is pre-scaled by the texture width and carries a 1/size texel unit.
 - The native floor UV orientation is world-fixed and follows the cardinal corner table rather than rotating freely with the camera.
 - Floors receive one LOS tile shade, while walls and ceilings receive transformed vertex shade behavior.
@@ -317,17 +319,19 @@ The following experiments were tested and should not be repeated without new sou
 - Explicitly truncating the final texel coordinate of that `size - 1` ramp, which compared slightly worse still.
 - Adding arbitrary UV offsets can improve one static screenshot while making motion continuity and other orientations worse.
 - Smoothing the floor shade field would hide native tile ownership and is not justified by the command stream.
+- Deriving wall V from `(128 - floorHeight) / 32` so the texture repeats vertically. The decoded corner codes assign one complete texture per submitted wall polygon, and the repeat disagreed with the software path's unit-square mapping whenever the raster mode flipped.
+- Reconstructing the wall polygon per fragment (`sourceWallRasterUv`) to emulate the source scanline mapper. Its clipping and scanline walk disagreed with the hardware rasterization of the same triangles and appeared as shear within a face; it was removed together with the per-tile raster-mode flip.
 - Moving doors to the doorway tile floor breaks doors whose authored object Z intentionally differs from that tile.
 - Tracing `cs:[bx+6960h]` for mapping behavior. It is a texture unpacker reached only from the sprite command.
 
 ## Validation completed before this handoff
 
-The renderer validation completed successfully with 32 test files and 412 passing tests.
+The renderer validation completed successfully with 32 test files and 411 passing tests.
 `npm run build` also completed successfully and includes `tsc --noEmit` before the Vite production build.
 There is no separate `npm run typecheck` script.
 
-The frame oracle was run end to end and its motion invariants held.
-The new shader was confirmed to compile and render in a headless WebGL context.
+The frame oracle was run end to end at the lit profile and its motion invariants held, with no discontinuity spikes in any sequence.
+The simplified shader was confirmed to compile and render in a headless WebGL context through the lit motion captures.
 
 ## Remaining gaps
 

@@ -10,6 +10,7 @@
     "build": "tsc --noEmit && vite build",
     "test": "vitest run",
     "frames": "npm run build && node scripts/capture-frames.mjs",
+    "motion": "npm run build && node scripts/capture-motion.mjs",
     "check": "npm run test && npm run build"
   },
   "dependencies": {
