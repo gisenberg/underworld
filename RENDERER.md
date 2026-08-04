@@ -5,6 +5,9 @@
 This document records the current Ultima Underworld renderer state, the user-visible failures that remain, the native evidence collected so far, and the guardrails for the next implementation pass.
 The target is visual and behavioral parity with the original UW1 executable, not a modernized interpretation of its lighting or texture mapping.
 
+This document is the durable reference for decoded source behaviour, confirmed facts, and tooling.
+The open, undiagnosed rendering defects are tracked separately in [`docs/RENDERING-INVESTIGATION.md`](docs/RENDERING-INVESTIGATION.md), which is written as a brief for whoever picks the work up next.
+
 ## Current status
 
 The command stream that draws textured terrain polygons has now been decoded from the UW1 executable, and the browser renderer's texel addressing has been corrected to match it.
@@ -136,11 +139,15 @@ The renderer now truncates the source ramp instead, in `sourceTerrainSampleUv`:
 
 ```glsl
 vec2 range = sourceTerrainFixedPointUnits(size) / vec2(256.0, size);
-vec2 texel = min(floor(clamped * range), size - 1.0);
+vec2 texel = mod(floor(unitUv * range), size);
 ```
 
-This is a genuine one-texel phase error that was present across the middle of every terrain surface, which matches the reported symptom of floors whose repeated high-contrast texels look a step out of place.
-It is not, on its own, proof that the motion complaint is fully resolved.
+This is a genuine one-texel phase error that was present across the middle of every terrain surface.
+
+It did not resolve the user's reported symptoms, and the first version of it introduced a regression.
+That version clamped the unit coordinate to 0 through 1, which broke walls: `appendWall` derives V from `(128 - floorHeight) / 32`, reaching 4.0 on a full-height wall because the texture repeats vertically, and clamping collapsed every repeat past the first into the final texel row.
+The address now wraps, which is why `mod` appears above.
+Anything else that assumes terrain UVs lie within 0 through 1 is suspect for the same reason.
 
 The same decoding corrected the fixed-point interpolation granularity in the wall raster path.
 It previously carried 31 or 63 units per full texture axis; it now carries the source's `size * 256 - 1` for U and `size * size - 1` for V, which is roughly 260 times finer and matches the accumulators the span loop actually uses.
@@ -305,6 +312,8 @@ The following experiments were tested and should not be repeated without new sou
 - Routing floors through the wall software-polygon rasterizer produced curved, swimming textures and was reverted.
 - Screen-affine floor mapping compared worse than perspective-correct mapping against the native index oracle.
 - Sampling texel centres over a `size - 1` coordinate range, which the disassembly has now shown to be wrong in the interior of every surface.
+- Clamping the terrain texel address to a single texture repeat, which flattened every repeated wall row into the last texel row.
+- Deciding the texture mapper per tile per frame from a depth ratio, as a theory of the texture-shearing complaint. Forcing perspective everywhere moved wall pixel churn only from 29.1 to 27.0 percent, so the mode switch is not the cause.
 - Explicitly truncating the final texel coordinate of that `size - 1` ramp, which compared slightly worse still.
 - Adding arbitrary UV offsets can improve one static screenshot while making motion continuity and other orientations worse.
 - Smoothing the floor shade field would hide native tile ownership and is not justified by the command stream.
