@@ -833,7 +833,21 @@ export class PaletteLightingRenderer {
             vec2 surfacePosition = vec2(worldPosition.x, -worldPosition.z);
             encodedSourceTile = texture2D(sourceTiles, screenUv);
             float ownedDepth = texture2D(sourceTileDepth, screenUv).r;
-            ownedSurface = step(abs(ownedDepth - depth), 0.000001);
+            // The ownership pass draws the same geometry through a different
+            // shader program, so its depth buffer agrees with the colour pass
+            // only up to floating-point scheduling noise, measured at up to a
+            // few millionths in nonlinear depth. The previous raw comparison
+            // at one millionth failed across most of the viewport, which sent
+            // terrain pixels down the object path and over-darkened them, most
+            // visibly as near-black rooms at the unlit profile. Comparing
+            // linear view depths within half a raster unit accepts that noise
+            // while still rejecting genuinely different surfaces.
+            vec4 ownedUnprojected = projectionInverse *
+              vec4(0.0, 0.0, ownedDepth * 2.0 - 1.0, 1.0);
+            ownedSurface = step(
+              abs(ownedUnprojected.z / ownedUnprojected.w - viewPosition.z),
+              1.0 / 512.0
+            );
             float directObjectShade = step(0.25, encodedSourceTile.b) *
               (1.0 - step(0.75, encodedSourceTile.b)) * ownedSurface;
             if (directObjectShade > 0.5) {
