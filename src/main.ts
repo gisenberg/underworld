@@ -75,6 +75,8 @@ export interface SourceFrameCapture {
   setLightProfile(profile: number): void;
   saveNative(slot: number): void;
   readFrame(): CapturedSourceFrame;
+  /** Diagnostic access to the live scene graph for capture harnesses. */
+  scene(): unknown;
 }
 
 declare global {
@@ -1436,6 +1438,9 @@ async function start(): Promise<void> {
         // every capture claims the ambient profile it did not use.
         view.dataset.lightProfile = String(profile);
       },
+      // Diagnostic access to the live scene graph, so a capture harness can
+      // inspect object placement without screen-space guesswork.
+      scene: () => scene,
       saveNative: (slot) => {
         // Reuses the ordinary save path, which also persists the DOS-format
         // archive under nativeSaveStorageKey. The frame oracle reads it from

@@ -1731,7 +1731,12 @@ function buildBuiltInModelGroup(
         verticalPosition,
         -(vertex.y - model.origin[1]),
       );
-      bucket.uvs.push(vertex.u, vertex.v);
+      // Model UVs put V zero at the top of the source bitmap, while these
+      // textures are uploaded with flipY enabled, which puts texture V one at
+      // the bitmap's first row. Pushing V unflipped rendered every mapped
+      // model texture upside down, which showed a door bitmap's transparent
+      // top margin as a gap along the floor.
+      bucket.uvs.push(vertex.u, 1 - vertex.v);
       const shade = vertex.shadeDark ?? 0;
       bucket.shades.push(shade);
       if (shade !== 0) bucket.vertexShaded = true;

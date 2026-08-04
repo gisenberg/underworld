@@ -280,7 +280,7 @@ function parseNode(
   modelIndex: number,
   vertices: ModelVertex[],
   triangles: ModelTriangle[],
-  modelState: { origin: [number, number, number] },
+  modelState: { origin: [number, number, number] | undefined },
   initialColor: number,
   recursionDepth = 0,
   inheritedVisibilityPlanes: ModelVisibilityPlane[] = [],
@@ -596,15 +596,45 @@ export function parseBuiltInModels(executable: Uint8Array): BuiltInModel[] {
     reader.dword();
     const extents: [number, number, number] = [reader.fixed(), reader.fixed(), reader.fixed()];
     const triangles: ModelTriangle[] = [];
-    const modelState = { origin: [0, 0, 0] as [number, number, number] };
+    const modelState = { origin: undefined as [number, number, number] | undefined };
     parseNode(reader, modelIndex, [], triangles, modelState, 0);
+    const collapsed = collapseEquivalentFacePlaneBranches(triangles);
     return {
       index: modelIndex,
       extents,
-      origin: modelState.origin,
-      triangles: collapseEquivalentFacePlaneBranches(triangles),
+      // An origin node (command 0x0078) is optional. Every model that carries
+      // one places it at the horizontal midpoint of the geometry with the
+      // vertical component half an extent above the base, so a model without
+      // one gets the same anchor synthesized from its vertices. The flat quad
+      // models (levers, switches, writing, decals, tmap panels) have no origin
+      // node, and treating their anchor as zero raised a tmap panel by half a
+      // tile and pushed it off centre into the wall plane.
+      origin: modelState.origin ?? synthesizedOrigin(collapsed, extents),
+      triangles: collapsed,
     };
   });
+}
+
+function synthesizedOrigin(
+  triangles: readonly ModelTriangle[],
+  extents: readonly [number, number, number],
+): [number, number, number] {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let baseZ = Infinity;
+  for (const triangle of triangles) {
+    for (const vertex of triangle.vertices) {
+      minX = Math.min(minX, vertex.x);
+      maxX = Math.max(maxX, vertex.x);
+      minY = Math.min(minY, vertex.y);
+      maxY = Math.max(maxY, vertex.y);
+      if (!vertex.variableCeiling) baseZ = Math.min(baseZ, vertex.z);
+    }
+  }
+  if (!Number.isFinite(minX) || !Number.isFinite(baseZ)) return [0, 0, 0];
+  return [(minX + maxX) / 2, (minY + maxY) / 2, baseZ + extents[1] / 2];
 }
 
 export const UW1_MODEL_BY_ITEM = new Map<number, number>([
