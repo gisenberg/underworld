@@ -1557,7 +1557,15 @@ function addDecal(group: THREE.Group, object: LevelObject, assets: WorldObjectAs
       : object.itemId === 0x166
         ? 0x12
         : 0x14;
-  if (addMappedBuiltInModel(group, object, assets.builtInModels[modelIndex], texture, assets)) return;
+  if (addMappedBuiltInModel(
+    group,
+    object,
+    assets.builtInModels[modelIndex],
+    texture,
+    assets,
+    {},
+    wallAnchoredPosition(object),
+  )) return;
 
   let x = object.tileX;
   let mapY = object.tileY;
@@ -1588,7 +1596,15 @@ function addTmapObject(group: THREE.Group, level: Level, object: LevelObject, as
   const mappingIndex = object.owner < level.wallTextureMap.length ? object.owner : 0;
   const texture = assets.wallTextures[level.wallTextureMap[mappingIndex]!];
   if (!texture) return;
-  if (addMappedBuiltInModel(group, object, assets.builtInModels[0x16], texture, assets)) return;
+  if (addMappedBuiltInModel(
+    group,
+    object,
+    assets.builtInModels[0x16],
+    texture,
+    assets,
+    {},
+    wallAnchoredPosition(object),
+  )) return;
 
   const xFraction = object.x > 4 ? object.x + 1 : object.x;
   const yFraction = object.y > 4 ? object.y + 1 : object.y;
@@ -1823,6 +1839,25 @@ function addBuiltInModel(
   return true;
 }
 
+/**
+ * Anchor for a wall-mounted quad object. The packed object position places
+ * the plane up to a sixteenth of a tile away from the wall it decorates,
+ * which reads as a floating panel with parallax. The cardinal heading names
+ * the wall, so the wall-normal axis snaps to just inside that tile edge, the
+ * same plane the sprite-quad fallback path always used.
+ */
+function wallAnchoredPosition(object: LevelObject): THREE.Vector3 {
+  const position = objectPosition(object);
+  switch (object.heading & 7) {
+    case 0: position.z = -(object.tileY + 0.998); break;
+    case 2: position.x = object.tileX + 0.998; break;
+    case 4: position.z = -(object.tileY + 0.002); break;
+    case 6: position.x = object.tileX + 0.002; break;
+    default: break;
+  }
+  return position;
+}
+
 function addMappedBuiltInModel(
   group: THREE.Group,
   object: LevelObject,
@@ -1830,13 +1865,14 @@ function addMappedBuiltInModel(
   texture: THREE.Texture,
   assets: Pick<WorldObjectAssets, "modelTextures" | "palette">,
   options: Omit<BuiltInModelRenderOptions, "mappedTextureOverride"> = {},
+  position?: THREE.Vector3,
 ): boolean {
   const modelGroup = buildBuiltInModelGroup(model, assets, {
     ...options,
     mappedTextureOverride: texture,
   });
   if (!modelGroup) return false;
-  modelGroup.position.copy(objectPosition(object));
+  modelGroup.position.copy(position ?? objectPosition(object));
   modelGroup.rotation.y = headingAngle(object.heading);
   modelGroup.name = objectName(object);
   modelGroup.userData.object = object;
