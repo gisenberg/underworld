@@ -358,14 +358,20 @@ Worth trying next: pressing the button while the pointer is still in motion, che
 
 Until a native frame exists, no claim of parity can be made from this repository's own evidence, and the texel-ramp correction rests on the disassembly alone.
 
-### 2. The shaded span routine is only partially traced
+### 2. The LOS arc walker under-submits and is patched by a fallback
+
+The reconstruction of the source's visible-tile arc walk in `sourceTileVisibility` drops open tiles the source submits: position sweeps across a single room produced masks between 2 and 21 tiles for near-identical views, which blacked out whole visible rooms.
+A conservative straight-line fallback now unions with the walker's result (open tiles within the viewing distance, inside a frustum-shaped cone, with line of sight to the camera), so rooms can no longer vanish, but the walker itself has not been re-derived from the executable and its per-face flags in the fallback are simply all faces.
+Re-tracing `seg` routines behind the LOS workspace against `UW.EXE` would restore exact parity and allow the fallback to be removed.
+
+### 3. The shaded span routine is only partially traced
 
 `seg003_545`, used by command `0x34`, was confirmed to share the texture record layout and texel addressing of `seg003_1DA`.
 Its shade interpolation was not traced to the same depth.
 
 That matters for the wall and ceiling vertex-shade behavior described above, which is currently reconstructed rather than decoded.
 
-### 3. The frame oracle has no cross-run baseline
+### 4. The frame oracle has no cross-run baseline
 
 The harness detects motion defects within a single run.
 It does not yet compare a run against a recorded baseline, so a slow drift across commits would go unnoticed.

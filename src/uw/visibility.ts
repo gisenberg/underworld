@@ -1,4 +1,4 @@
-import { MAP_SIZE, TileType, type Level, type Tile } from "./formats";
+import { MAP_SIZE, TileType, isPointOpen, type Level, type Tile } from "./formats";
 import type { ShadeProfile } from "./lighting";
 
 const SHADE_WIDTH = 33;
@@ -503,6 +503,71 @@ export function sourceTileVisibility(
       }
     }
   }
+
+  // The reconstructed arc walk above drops open tiles the source submits: at
+  // some positions the mask collapses to two or three tiles, which blacks out
+  // whole rooms that are plainly in view. Until the walker is re-derived from
+  // the executable, union it with a conservative straight-line fallback:
+  // every open tile within the profile's viewing distance whose centre has
+  // line of sight from the camera is submitted with every face, shaded from
+  // the same distance table the scan uses. Solid geometry still occludes, so
+  // this cannot draw through walls; it can only recover dropped tiles.
+  const squareRoot = (value: number): number => {
+    if (value <= 0) return 0;
+    let estimate = value < 0x100 ? 4 : 0x40;
+    for (let iteration = 0; iteration < 5; iteration += 1) {
+      estimate = Math.floor((estimate + Math.floor(value / estimate)) / 2);
+    }
+    return estimate;
+  };
+  const lineOfSight = (endX: number, endY: number): boolean => {
+    const distance = Math.hypot(endX - cameraWorldX, endY - cameraMapY);
+    const steps = Math.max(1, Math.ceil(distance / 0.05));
+    for (let step = 1; step < steps; step += 1) {
+      const amount = step / steps;
+      const worldX = cameraWorldX + (endX - cameraWorldX) * amount;
+      const mapY = cameraMapY + (endY - cameraMapY) * amount;
+      const tileX = Math.floor(worldX);
+      const tileY = Math.floor(mapY);
+      if (tileX < 0 || tileY < 0 || tileX >= MAP_SIZE || tileY >= MAP_SIZE) return false;
+      const tile = tileAtIndex(level, tileY * MAP_SIZE + tileX);
+      if (!isPointOpen(tile, worldX - tileX, mapY - tileY)) return false;
+    }
+    return true;
+  };
+  const forwardX = -Math.sin(cameraYaw);
+  const forwardY = Math.cos(cameraYaw);
+  const reach = Math.min(15, profile.viewingDistance);
+  for (let deltaY = -reach; deltaY <= reach; deltaY += 1) {
+    for (let deltaX = -reach; deltaX <= reach; deltaX += 1) {
+      const tileX = playerTileX + deltaX;
+      const tileY = playerTileY + deltaY;
+      if (tileX < 0 || tileY < 0 || tileX >= MAP_SIZE || tileY >= MAP_SIZE) continue;
+      const tileIndex = tileY * MAP_SIZE + tileX;
+      if ((tileFlags[tileIndex]! & 0x80) !== 0) continue;
+      if (tileAtIndex(level, tileIndex).type === TileType.Solid) continue;
+      // The source submits the forward view only, so keep the fallback inside
+      // a cone slightly wider than the rendered frustum: the horizontal
+      // half-angle is about 57 degrees (slope 1.54), with lateral slack so a
+      // tile whose centre sits outside still contributes its onscreen faces,
+      // and half a tile of slack behind for the player's own row.
+      const ahead = (tileX + 0.5 - cameraWorldX) * forwardX +
+        (tileY + 0.5 - cameraMapY) * forwardY;
+      if (ahead < -0.5) continue;
+      const lateral = Math.abs(
+        (tileX + 0.5 - cameraWorldX) * forwardY -
+        (tileY + 0.5 - cameraMapY) * forwardX,
+      );
+      if (lateral > ahead * 1.6 + 1.5) continue;
+      const band = squareRoot(deltaX * deltaX + deltaY * deltaY);
+      if (band > profile.viewingDistance) continue;
+      if (!lineOfSight(tileX + 0.5, tileY + 0.5)) continue;
+      tileFlags[tileIndex] = 0xfc;
+      tileShades[tileIndex] = profile.levels[Math.min(15, band)]! & 0x0f;
+      visibleTiles[tileIndex] = 0xff;
+    }
+  }
+
   return { visibleTiles, tileFlags, tileShades, shadeData, cardinal, distance: maximumDistance };
 }
 
