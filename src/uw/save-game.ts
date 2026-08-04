@@ -100,6 +100,7 @@ export interface Uw1PlayerDat {
   poisonStrength: number;
   orbDestroyed: boolean;
   cupFound: boolean;
+  armageddon: boolean;
   intoxication: number;
   hallucinationStability: number;
   garamonBuried: boolean;
@@ -261,6 +262,7 @@ export function decodeUw1PlayerDat(encoded: Uint8Array): Uw1PlayerDat {
     poisonStrength: bytes[96]! >>> 2 & 0x0f,
     orbDestroyed: (bytes[97]! & 0x20) !== 0,
     cupFound: (bytes[97]! & 0x40) !== 0,
+    armageddon: (bytes[97]! & 0x10) !== 0,
     intoxication: status >>> 4 & 0x3f,
     hallucinationStability: status >>> 2 & 3,
     garamonBuried: (status >>> 10 & 3) === 3,
@@ -335,7 +337,10 @@ export function encodeUw1PlayerDat(save: Uw1PlayerDat): Uint8Array {
   bytes[96] = (Math.min(3, save.activeSpellEffects.length) & 3) << 6
     | (save.poisonStrength & 0x0f) << 2
     | save.incenseCounter & 3;
-  bytes[97] = bytes[97]! & ~0x60 | (save.orbDestroyed ? 0x20 : 0) | (save.cupFound ? 0x40 : 0);
+  bytes[97] = bytes[97]! & ~0x70
+    | (save.armageddon ? 0x10 : 0)
+    | (save.orbDestroyed ? 0x20 : 0)
+    | (save.cupFound ? 0x40 : 0);
   writeUint16(
     bytes,
     98,
@@ -842,6 +847,7 @@ export function browserSaveToUw1PlayerDat(
     poisonStrength: player.poisonStrength ?? (player.poisoned ? 1 : 0),
     orbDestroyed: save.interaction.tybalOrbDestroyed ?? false,
     cupFound: save.interaction.gotCupOfWonder ?? false,
+    armageddon: save.interaction.armageddon ?? false,
     intoxication: player.intoxication,
     hallucinationStability: Math.min(
       3,
@@ -1233,6 +1239,7 @@ export function decodeUw1DosSaveBundle(
       moonstoneLevel: playerDat.moonstoneLevel,
       garamonBuried: playerDat.garamonBuried,
       tybalOrbDestroyed: playerDat.orbDestroyed,
+      armageddon: playerDat.armageddon,
     },
     activationVariables,
     activationBitVariables: [],

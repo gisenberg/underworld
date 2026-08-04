@@ -13,6 +13,7 @@ describe("UW1 runic magic", () => {
     expect(preparedSpell([8, 11])?.name).toBe("Light");
     expect(preparedSpell([15, 5])?.name).toBe("Fireball");
     expect(preparedSpell([21, 15, 23])?.name).toBe("Tremor");
+    expect(preparedSpell([21, 10, 2])?.name).toBe("Armageddon");
     expect(preparedSpell([11, 8])).toBeUndefined();
   });
 

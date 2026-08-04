@@ -100,6 +100,7 @@ describe("browser save state", () => {
       poisonStrength: 11,
       orbDestroyed: true,
       cupFound: true,
+      armageddon: true,
       intoxication: 37,
       hallucinationStability: 3,
       garamonBuried: true,
@@ -192,6 +193,7 @@ describe("browser save state", () => {
       intoxication: 37,
       hallucinationStability: 3,
       garamonBuried: true,
+      armageddon: true,
       classIndex: 6,
       gameClock: 0xfedcba98,
     });
@@ -341,6 +343,7 @@ describe("browser save state", () => {
         moonstoneLevel: 2,
         garamonBuried: true,
         tybalOrbDestroyed: true,
+        armageddon: true,
       },
       activationVariables: Array.from({ length: 512 }, (_value, index) => index & 0x3f),
       activationBitVariables: [],
@@ -369,6 +372,7 @@ describe("browser save state", () => {
       poisonStrength: 4,
       cupFound: true,
       orbDestroyed: true,
+      armageddon: true,
       garamonBuried: true,
     });
     expect(playerDat.inventory).toHaveLength(3);

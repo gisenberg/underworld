@@ -100,6 +100,13 @@ export type InteractionMode = "default" | "talk" | "look" | "pickup" | "use" | "
 export type PanelMode = "inventory" | "stats" | "runes";
 type CommandMenu = "actions" | "options" | "save" | "restore" | "quit" | "music" | "sound" | "details";
 
+const SOURCE_LIGHT_EQUIPMENT_SLOTS = [
+  "rightShoulder",
+  "leftShoulder",
+  "rightHand",
+  "leftHand",
+] as const satisfies readonly EquipmentSlot[];
+
 export function sourceCanOpenOptions(
   heldObject: LevelObject | undefined,
   actionPending = false,
@@ -190,7 +197,15 @@ export function sourceGlowingRockRecipient(
   inventory: readonly LevelObject[],
   hand: LevelObject | undefined,
 ): LevelObject | undefined {
-  return inventory.find((object) => object.itemId === 0x129) ?? hand;
+  if (hand?.itemId === 0x129) return hand;
+  return inventory.find((object) => object !== hand && object.itemId === 0x129);
+}
+
+export function sourceGlowingRockCombinedQuantity(
+  recipient: LevelObject,
+  used: LevelObject,
+): number {
+  return (inventoryObjectQuantity(recipient) + inventoryObjectQuantity(used)) & 0x3ff;
 }
 
 export function sourceObjectAllowsUseSpell(itemId: number): boolean {
@@ -346,6 +361,30 @@ export function sourceConversationStackTarget(
   );
 }
 
+export function sourceObjectGraphContainsItem(
+  object: LevelObject,
+  objectTable: readonly (LevelObject | undefined)[],
+  itemId: number,
+): boolean {
+  const visited = new Set<number>();
+  const contains = (candidate: LevelObject): boolean => {
+    if (candidate.itemId === itemId) return true;
+    if (candidate.quantityFlag || visited.has(candidate.listIndex)) return false;
+    visited.add(candidate.listIndex);
+    const chain = new Set<number>();
+    let link = candidate.specialLink;
+    while (link > 0 && link < objectTable.length && !chain.has(link)) {
+      chain.add(link);
+      const child = objectTable[link];
+      if (!child) break;
+      if (contains(child)) return true;
+      link = child.next;
+    }
+    return false;
+  };
+  return contains(object);
+}
+
 export function spillSourceWorldContainer(
   level: Level,
   container: LevelObject,
@@ -439,6 +478,7 @@ const COMPASS_INDICATOR_CENTERS: ReadonlyArray<readonly [number, number]> = [
 const FLASK_SLICE_Y = [26, 24, 22, 20, 18, 16, 15, 14, 13, 11, 9, 7, 5] as const;
 const SPELL_EFFECT_ICON = new Map<string, number>([
   ["leap", 0], ["slow-fall", 1], ["levitate", 2], ["water-walk", 3], ["fly", 4],
+  ["luck", 5],
   ["stealth", 6], ["conceal", 7],
   ["invisibility", 8], ["missile-protection", 9], ["resist-fire", 10], ["freeze-time", 11],
   ["roaming-sight", 12], ["speed", 13], ["telekinesis", 14], ["resist-blows", 15],
@@ -525,6 +565,7 @@ export interface InteractionSnapshot {
   moonstoneLevel?: number;
   garamonBuried?: boolean;
   tybalOrbDestroyed?: boolean;
+  armageddon?: boolean;
 }
 
 const EQUIPMENT_HIT_AREAS: Array<{
@@ -595,6 +636,8 @@ export function sourceObjectSpellDefinition(
   if (spell.kind !== "runic") return undefined;
   const objectOnlyDuration = spell.index === 5
     ? { name: "Leap", effect: "leap" }
+    : spell.index === 6
+      ? { name: "Curse", effect: "luck" }
     : spell.index === 17
       ? { name: "Thick Skin", effect: "thick-skin" }
       : spell.index === 18
@@ -648,6 +691,31 @@ export function sourceLightQualityDecrement(
   const elapsed = Math.max(0, Math.floor(elapsedUpdateCount));
   if (elapsed > 1) decrement += Math.floor(elapsed / divisor);
   return decrement;
+}
+
+export function sourceFountainUseStringIndex(spellMajor?: number): number {
+  return spellMajor === 4 ? 249 : 237;
+}
+
+export function sourceAnimatedFountainTarget(
+  animation: LevelObject,
+  objectTable: readonly (LevelObject | undefined)[],
+): LevelObject | undefined {
+  if (animation.itemId !== 0x1c9 || animation.next === 0) return undefined;
+  const target = objectTable[animation.next];
+  return target?.itemId === 0x12e ? target : undefined;
+}
+
+export type SourceUsePostProcessing = "generic" | "food-handler" | "none";
+
+export function sourceUsePostProcessing(itemId: number): SourceUsePostProcessing {
+  const majorClass = itemId >> 6 & 7;
+  const minorClass = itemId >> 4 & 3;
+  const classIndex = itemId & 0x0f;
+  if (majorClass === 2 && minorClass === 1 && classIndex >= 8) return "none";
+  if (majorClass === 2 && minorClass === 3) return "food-handler";
+  if (majorClass === 4 && minorClass === 3) return "none";
+  return "generic";
 }
 
 export const SOURCE_HALLUCINATION_DURATION = 3 * SOURCE_PLAYER_STATUS_TICK_SECONDS;
@@ -832,6 +900,13 @@ export function sourceFlameWindTiles(
 ): Array<{ tileX: number; tileY: number }> {
   const tileX = Math.floor(worldX + directionX * 4);
   const tileY = Math.floor(mapY - directionZ * 4);
+  return sourceSpellCrossTiles(tileX, tileY);
+}
+
+function sourceSpellCrossTiles(
+  tileX: number,
+  tileY: number,
+): Array<{ tileX: number; tileY: number }> {
   return [
     { tileX, tileY },
     { tileX: tileX + 1, tileY },
@@ -1030,6 +1105,7 @@ export class InteractionController {
   private moonstoneLevel = 2;
   private garamonBuried = false;
   private tybalOrbDestroyed = false;
+  private armageddon = false;
   private instrument: { itemId: number; notes: string } | undefined;
   private activeLightBrightness = 0;
   private sourceStatusUpdateCounter = 0;
@@ -1298,8 +1374,13 @@ export class InteractionController {
   dropHeldInWorld(): boolean {
     const object = this.inventory.hand;
     if (!object || !this.world.dropObject(this.camera, object)) return false;
+    const containsMoonstone = sourceObjectGraphContainsItem(
+      object,
+      this.assets.level.objectTable,
+      0x126,
+    );
     this.inventory.takeHand();
-    if (object.itemId === 0x126) this.moonstoneLevel = this.assets.level.index + 1;
+    if (containsMoonstone) this.moonstoneLevel = this.assets.level.index + 1;
     this.render();
     return true;
   }
@@ -1307,6 +1388,11 @@ export class InteractionController {
   throwHeldInWorld(screenPoint?: THREE.Vector2): boolean {
     const object = this.inventory.hand;
     if (!object) return false;
+    const containsMoonstone = sourceObjectGraphContainsItem(
+      object,
+      this.assets.level.objectTable,
+      0x126,
+    );
     const mass = this.assets.objectProperties[object.itemId]?.mass ?? 1;
     const damage = Math.max(1, 1 + Math.floor(mass / 4));
     const attackScore = (this.playerSkills[2] ?? 0) + Math.floor(this.playerDexterity / 7) + 7;
@@ -1321,6 +1407,7 @@ export class InteractionController {
       this.pointerProjectileDirection(screenPoint),
     )) return false;
     this.inventory.takeHand();
+    if (containsMoonstone) this.moonstoneLevel = this.assets.level.index + 1;
     this.render();
     return true;
   }
@@ -1328,8 +1415,13 @@ export class InteractionController {
   prepareLevelChange(worldX: number, mapY: number): LevelObject | undefined {
     const object = this.inventory.hand;
     if (!object || !this.world.dropObjectAt(worldX, mapY, object)) return undefined;
+    const containsMoonstone = sourceObjectGraphContainsItem(
+      object,
+      this.assets.level.objectTable,
+      0x126,
+    );
     this.inventory.takeHand();
-    if (object.itemId === 0x126) this.moonstoneLevel = this.assets.level.index + 1;
+    if (containsMoonstone) this.moonstoneLevel = this.assets.level.index + 1;
     this.render();
     return object;
   }
@@ -1358,6 +1450,7 @@ export class InteractionController {
       moonstoneLevel: this.moonstoneLevel,
       garamonBuried: this.garamonBuried,
       tybalOrbDestroyed: this.tybalOrbDestroyed,
+      armageddon: this.armageddon,
     };
   }
 
@@ -1389,6 +1482,7 @@ export class InteractionController {
     this.moonstoneLevel = snapshot.moonstoneLevel ?? 2;
     this.garamonBuried = snapshot.garamonBuried ?? false;
     this.tybalOrbDestroyed = snapshot.tybalOrbDestroyed ?? false;
+    this.armageddon = snapshot.armageddon ?? false;
     this.pendingSpell = undefined;
     this.pendingSpellManaCost = 0;
     this.callbacks.audioChanged?.(this.musicEnabled, this.soundEnabled);
@@ -1661,7 +1755,8 @@ export class InteractionController {
 
   combatDefenseForBodyPart(bodyPart: number): number {
     const equipment = this.sourceEquipmentEffects;
-    return (this.playerSkills[1] ?? 0) + equipment.luckProtection +
+    return (this.playerSkills[1] ?? 0) + (this.activeSpellEffects.has("luck") ? 3 : 0) +
+      equipment.luckProtection +
       this.wornArmourEnchantmentBonus(bodyPart).protection;
   }
 
@@ -1805,7 +1900,7 @@ export class InteractionController {
 
   private burnEquippedLightSources(elapsedUpdateCount: number, sourceUpdateCounter: number): boolean {
     let changed = false;
-    for (const slot of ["rightShoulder", "leftShoulder", "rightHand", "leftHand"] as const) {
+    for (const slot of SOURCE_LIGHT_EQUIPMENT_SLOTS) {
       const object = this.inventory.equipment[slot];
       if (!object || object.itemId < 0x94 || object.itemId > 0x97) continue;
       const duration = this.assets.specificObjectProperties.lightSources[object.itemId - 0x90]?.duration ?? 0;
@@ -1934,7 +2029,6 @@ export class InteractionController {
       }
     }
     changed = this.updateWards() || changed;
-    changed = this.updateGlowingRock() || changed;
     if (changed) {
       this.updateLightLevel();
       this.render();
@@ -2338,6 +2432,16 @@ export class InteractionController {
         if (this.moonstoneLevel === 0) this.show(this.assets.strings.get(1, 0x111));
         else this.callbacks.gateTravel?.(this.moonstoneLevel - 1);
         break;
+      case "armageddon":
+        this.inventory.clearAll();
+        this.knownRunes.fill(false);
+        this.activeRunes.splice(0);
+        this.assets.level.automap.fill(0xff);
+        this.silverTreeLevel = 0;
+        this.armageddon = true;
+        this.syncEquippedCurses(false);
+        this.updateLightLevel();
+        break;
       case "magic-arrow":
         this.launchSourceMagicProjectile(0x17);
         break;
@@ -2431,17 +2535,20 @@ export class InteractionController {
           break;
         }
         if (definition.effect === "flame-wind") {
-          const direction = this.camera.getWorldDirection(new THREE.Vector3());
-          const tiles = sourceFlameWindTiles(
+          this.world.visitSourceClass6SpellTiles(
             this.camera.position.x,
             -this.camera.position.z,
-            direction.x,
-            direction.z,
-          );
-          this.world.spawnAnimoOnTiles(tiles, 2);
-          this.world.affectObjectsOnTiles(
-            tiles,
-            (object) => this.world.attackObject(object, this.diceRoll(10, 6), undefined, 0x0b),
+            this.camera.rotation.y,
+            this.diceRoll(3, 4),
+            (tileX, tileY) => {
+              const tiles = sourceSpellCrossTiles(tileX, tileY);
+              this.world.spawnAnimoOnTiles(tiles, 2);
+              for (const tile of tiles) {
+                this.world.affectObjectsInSourceTile(tile.tileX, tile.tileY, (object) => {
+                  this.world.attackObject(object, this.diceRoll(10, 6), undefined, 0x0b);
+                });
+              }
+            },
           );
           break;
         }
@@ -2641,6 +2748,8 @@ export class InteractionController {
         return this.launchSourceMagicProjectile(0x14);
       case 49:
         return this.launchSourceMagicProjectile(0x16);
+      case 50:
+        return true;
       case 21:
       case 25:
       case 26: {
@@ -2670,23 +2779,22 @@ export class InteractionController {
         return true;
       }
       case 31: {
-        const tiles = this.world.sourceClass6SpellTileSelections(
+        this.world.visitSourceClass6SpellTiles(
           this.camera.position.x,
           -this.camera.position.z,
           this.camera.rotation.y,
           this.diceRoll(3, 4),
+          (tileX, tileY) => {
+            this.world.spawnAnimoOnTiles([{ tileX, tileY }], 5);
+            this.world.affectObjectsInSourceTile(tileX, tileY, (target) => {
+              this.world.attackObject(target, this.diceRoll(6, 5), undefined, 3);
+            });
+          },
         );
-        this.world.spawnAnimoOnTiles(tiles, 5);
-        for (const { tileX, tileY } of tiles) {
-          this.world.affectObjectsInSourceTile(tileX, tileY, (target) => {
-            this.world.attackObject(target, this.diceRoll(6, 5), undefined, 3);
-          });
-        }
         this.callbacks.worldChanged();
         return true;
       }
       case 40:
-      case 45:
         this.world.affectCrittersInRadius(
           this.camera.position.x,
           -this.camera.position.z,
@@ -2698,8 +2806,24 @@ export class InteractionController {
               this.sourceSpellAffectsTarget(target, 3),
             )) {
               this.world.spawnAnimoAtObject(target, 7);
-            } else if (spell.index === 45) {
-              this.world.attackObject(target, this.diceRoll(10, 6), undefined, 0x0b);
+            }
+          },
+        );
+        this.callbacks.worldChanged();
+        return true;
+      case 45:
+        this.world.visitSourceClass6SpellTiles(
+          this.camera.position.x,
+          -this.camera.position.z,
+          this.camera.rotation.y,
+          this.diceRoll(3, 4),
+          (tileX, tileY) => {
+            const tiles = sourceSpellCrossTiles(tileX, tileY);
+            this.world.spawnAnimoOnTiles(tiles, 2);
+            for (const tile of tiles) {
+              this.world.affectObjectsInSourceTile(tile.tileX, tile.tileY, (target) => {
+                this.world.attackObject(target, this.diceRoll(10, 6), undefined, 0x0b);
+              });
             }
           },
         );
@@ -2790,6 +2914,11 @@ export class InteractionController {
       this.requestQuantity(inventoryObjectQuantity(object), (amount) => this.pickup(object, amount));
       return;
     }
+    const containsMoonstone = sourceObjectGraphContainsItem(
+      object,
+      this.assets.level.objectTable,
+      0x126,
+    );
     const originalQuantity = inventoryObjectQuantity(object);
     const initialContents = this.prepareInventoryObjectGraph(object);
     const result = quantity === undefined || quantity >= originalQuantity
@@ -2805,7 +2934,7 @@ export class InteractionController {
       this.show(this.assets.strings.get(1, 96));
       return;
     }
-    if (object.itemId === 0x126) this.moonstoneLevel = 0;
+    if (containsMoonstone) this.moonstoneLevel = 0;
     this.show(sourcePunctuatedLookText(lookAtObjectText(this.assets.strings, this.inventory.hand ?? object)));
     this.activation.notify("pickup", object);
     this.render();
@@ -3213,6 +3342,7 @@ export class InteractionController {
   }
 
   handleLevelEnter(levelIndex: number): void {
+    if (this.armageddon) this.assets.level.automap.fill(0xff);
     if (levelIndex === 6 && !this.tybalOrbDestroyed) {
       this.callbacks.tybalManaChanged?.("enter");
     }
@@ -3330,6 +3460,10 @@ export class InteractionController {
       this.useLeeches(object);
       return;
     }
+    if (object.itemId === 0x129 && !this.inventory.allObjects().includes(object)) {
+      this.useGlowingRock(object);
+      return;
+    }
     if (object.itemId === 0x114 && this.inventory.allObjects().includes(object)) {
       this.useExplodingBook(object);
       return;
@@ -3370,11 +3504,7 @@ export class InteractionController {
       return;
     }
     if (object.itemId === 0x1c9) {
-      const fountain = this.assets.level.objects.find((candidate) =>
-        candidate.itemId === 0x12e &&
-        candidate.tileX === object.tileX &&
-        candidate.tileY === object.tileY &&
-        !candidate.hidden);
+      const fountain = sourceAnimatedFountainTarget(object, this.assets.level.objectTable);
       if (fountain) this.useFountain(fountain);
       return;
     }
@@ -3398,11 +3528,14 @@ export class InteractionController {
       }
     }
     if (isWorkingWand(object.itemId)) {
+      notifyUse = false;
       objectSpellHandled = true;
       this.useWand(object);
       return;
     }
     if (isBrokenWand(object.itemId)) {
+      notifyUse = false;
+      objectSpellHandled = true;
       this.show(this.assets.strings.get(1, 152));
       return;
     }
@@ -3418,7 +3551,12 @@ export class InteractionController {
     }
     if ((object.itemId >= 0xb0 && object.itemId <= 0xba) ||
       (object.itemId >= 0xbd && object.itemId <= 0xbf)) {
-      this.consumeFood(object);
+      notifyUse = false;
+      objectSpellHandled = true;
+      this.consumeFood(object, () => {
+        if (fallbackSpell) this.castFallbackObjectSpell(object, fallbackSpell);
+        this.activation.notify("use", object);
+      });
       return;
     }
     if (object.itemId === 0x8f && this.inventory.allObjects().includes(object)) {
@@ -3431,6 +3569,7 @@ export class InteractionController {
       return;
     }
     if (object.itemId >= 0x130 && object.itemId <= 0x13f) {
+      notifyUse = false;
       objectSpellHandled = true;
       if (this.useReadableObject(object)) return;
     }
@@ -3458,14 +3597,18 @@ export class InteractionController {
     } finally {
       if (notifyUse) this.activation.notify("use", object);
       if (fallbackSpell && !objectSpellHandled) {
-        if (this.beginSourceMagicObjectCast()) {
-          this.callbacks.playSound?.(16);
-          this.castSourceUseSpell(fallbackSpell);
-          this.decrementSourceUseSpellCharge(object);
-        }
-        this.render();
+        this.castFallbackObjectSpell(object, fallbackSpell);
       }
     }
+  }
+
+  private castFallbackObjectSpell(object: LevelObject, spell: DecodedObjectSpell): void {
+    if (this.beginSourceMagicObjectCast()) {
+      this.callbacks.playSound?.(16);
+      this.castSourceUseSpell(spell);
+      this.decrementSourceUseSpellCharge(object);
+    }
+    this.render();
   }
 
   private useLeeches(object: LevelObject): void {
@@ -3653,11 +3796,22 @@ export class InteractionController {
       const spell = decodeObjectSpell(object.sourceSpell.encodedLink, object.sourceSpell.flags);
       if (spell) {
         this.castSourceUseSpell(spell);
-        this.show(this.assets.strings.get(1, spell.major === 4 ? 249 : 237));
+        this.show(this.assets.strings.get(1, sourceFountainUseStringIndex(spell.major)));
         return;
       }
     }
-    if (object.quality !== 0) this.show(this.assets.strings.get(1, 237));
+    this.show(this.assets.strings.get(1, sourceFountainUseStringIndex()));
+  }
+
+  private useGlowingRock(rock: LevelObject): void {
+    const recipient = sourceGlowingRockRecipient(this.inventory.allObjects(), this.inventory.hand);
+    if (!recipient) return;
+    const quantity = sourceGlowingRockCombinedQuantity(recipient, rock);
+    if (!this.world.deleteObject(rock)) return;
+    recipient.quantityFlag = true;
+    recipient.specialLink = quantity;
+    this.callbacks.worldChanged();
+    this.render();
   }
 
   private useFishingPole(): void {
@@ -3824,28 +3978,6 @@ export class InteractionController {
       if (this.triggerWardForCritterAt(target, ward.tileX, ward.tileY)) return true;
     }
     return false;
-  }
-
-  private updateGlowingRock(): boolean {
-    const carried = this.inventory.allObjects();
-    const recipient = sourceGlowingRockRecipient(carried, this.inventory.hand);
-    if (!recipient) return false;
-    const rock = this.world.objectNear(
-      0x129,
-      this.camera.position.x,
-      -this.camera.position.z,
-      0.4,
-    );
-    if (!rock) return false;
-    if (recipient.itemId === 0x129) {
-      recipient.quantityFlag = true;
-      recipient.specialLink = inventoryObjectQuantity(recipient) + 1;
-    } else {
-      recipient.specialLink = (recipient.specialLink + 1) & 0x3ff;
-    }
-    if (!this.world.deleteObject(rock)) return false;
-    this.callbacks.worldChanged();
-    return true;
   }
 
   private beginShrineMantra(): void {
@@ -4475,14 +4607,21 @@ export class InteractionController {
   private useLightSource(object: LevelObject): void {
     const carried = this.inventory.allObjects().includes(object);
     const lit = object.itemId >= 0x94;
-    if (!carried) return;
-    if (!lit && object.quality <= 0) {
+    if (!carried) {
+      this.show(this.assets.strings.get(1, 123));
+      return;
+    }
+    if (object.quality <= 0) {
       this.show(this.assets.strings.get(1, 124));
       return;
     }
+    if (!lit && !this.inventory.equipOneInFirstAvailableSlot(object, SOURCE_LIGHT_EQUIPMENT_SLOTS)) {
+      this.show(this.assets.strings.get(1, 246));
+      return;
+    }
     object.itemId += lit ? -4 : 4;
-    this.callbacks.playSound?.(16);
     this.world.refreshObject(object);
+    this.syncEquippedCurses(true);
     this.updateLightLevel();
     this.render();
   }
@@ -4648,7 +4787,7 @@ export class InteractionController {
     );
   }
 
-  private consumeFood(object: LevelObject): void {
+  private consumeFood(object: LevelObject, beforeConsume?: () => void): void {
     if (object.itemId === 0xbf) {
       this.show(this.assets.strings.get(1, 127));
       return;
@@ -4669,6 +4808,7 @@ export class InteractionController {
       this.show(`That ${objectNoun(this.assets.strings, object.itemId)}${this.assets.strings.get(1, tasteString)}`);
     }
     this.applySourceFoodConsumption(result);
+    beforeConsume?.();
     if (!this.inventory.consume(object)) this.world.deleteObject(object);
     this.render();
   }

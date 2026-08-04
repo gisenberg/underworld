@@ -429,6 +429,9 @@ async function start(): Promise<void> {
       sleepPathTile: (critter, tileX, tileY) => {
         interaction?.triggerWardForCritterAt(critter, tileX, tileY);
       },
+      critterMoved: (critter, worldX, mapY, height) => {
+        activation.updateObjectPosition(critter, worldX, mapY, height);
+      },
       random: sourceRandom,
     });
     if (savedLevel) worldObjects.restoreRemovedObjectIndices(savedLevel.removedObjectIndices);
@@ -458,6 +461,9 @@ async function start(): Promise<void> {
         if (currentRuntime === runtime) updateRuntimeMetadata();
       },
       damagePlayer: (amount, poison, damageType) => playerDamageHandler(amount, poison, damageType),
+      damageObject: (object, amount, damageType) => {
+        worldObjects.attackObject(object, amount, undefined, damageType, false);
+      },
       launchProjectile: (event) => { runtime.worldObjects.launchProjectile(event); },
       castSpell: (major, minor, trap) => {
         if (major === 5 && minor >= 1 && minor <= 4) {

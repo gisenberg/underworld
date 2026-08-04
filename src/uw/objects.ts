@@ -98,6 +98,7 @@ export interface WorldObjectCallbacks {
   playSoundAt?(soundId: number, object: LevelObject): void;
   combatMusic?(theme: 5 | 6 | 7): void;
   sleepPathTile?(critter: LevelObject, tileX: number, tileY: number): void;
+  critterMoved?(critter: LevelObject, worldX: number, mapY: number, height: number): void;
   applyPlayerSpellEffect?(effect: string, duration: number): void;
   dispelPlayerHunger?(): void;
   tybalOrbDestroyed?(): boolean;
@@ -714,23 +715,26 @@ export function sourceDirectionalSpellTiles(
   return tiles;
 }
 
-export function sourceClass6SpellTileSelections(
+function visitSourceSpellTileSelections(
   playerTileX: number,
   playerTileY: number,
   totalHeading: number,
+  distance: number,
+  radius: number,
   maximum: number,
   isOpen: (tileX: number, tileY: number) => boolean,
-  random: () => number = Math.random,
-): Array<{ tileX: number; tileY: number }> {
-  const offset = sourceHeadingRawOffset(totalHeading, 4);
+  random: () => number,
+  selected: (tileX: number, tileY: number) => void,
+): void {
+  const offset = sourceHeadingRawOffset(totalHeading, distance);
   const centerX = Math.trunc(playerTileX) + offset.x;
   const centerY = Math.trunc(playerTileY) + offset.mapY;
-  let minimumX = centerX - 2;
-  let minimumY = centerY - 2;
-  let xSpan = 5;
-  let ySpan = 5;
+  let minimumX = centerX - radius;
+  let minimumY = centerY - radius;
+  let xSpan = radius * 2 + 1;
+  let ySpan = radius * 2 + 1;
   if (minimumX >= 64 || minimumX + xSpan < 0 || minimumY >= 64 || minimumY + ySpan < 0) {
-    return [];
+    return;
   }
   if (minimumX < 0) {
     xSpan += minimumX;
@@ -744,23 +748,67 @@ export function sourceClass6SpellTileSelections(
   } else if (minimumY + ySpan >= 64) {
     ySpan -= minimumY + ySpan - 64;
   }
-  if (xSpan <= 0 || ySpan <= 0) return [];
+  if (xSpan <= 0 || ySpan <= 0) return;
   const maximumX = minimumX + xSpan;
   const maximumY = minimumY + ySpan;
   const divisor = xSpan * ySpan + 3;
-  const selected: Array<{ tileX: number; tileY: number }> = [];
   let remaining = Math.max(0, Math.trunc(maximum));
   for (let pass = 0; pass < 5 && remaining > 0; pass += 1) {
     for (let tileX = minimumX; tileX <= maximumX && remaining > 0; tileX += 1) {
       for (let tileY = minimumY; tileY <= maximumY && remaining > 0; tileY += 1) {
         if (tileX >= 64 || tileY >= 64 || !isOpen(tileX, tileY)) continue;
         if (sourceRandomModulo(random, divisor) >= remaining) continue;
-        selected.push({ tileX, tileY });
+        selected(tileX, tileY);
         remaining -= 1;
       }
     }
   }
-  return selected;
+}
+
+export function sourceClass6SpellTileSelections(
+  playerTileX: number,
+  playerTileY: number,
+  totalHeading: number,
+  maximum: number,
+  isOpen: (tileX: number, tileY: number) => boolean,
+  random: () => number = Math.random,
+): Array<{ tileX: number; tileY: number }> {
+  const result: Array<{ tileX: number; tileY: number }> = [];
+  visitSourceSpellTileSelections(
+    playerTileX,
+    playerTileY,
+    totalHeading,
+    4,
+    2,
+    maximum,
+    isOpen,
+    random,
+    (tileX, tileY) => result.push({ tileX, tileY }),
+  );
+  return result;
+}
+
+export function sourceTremorTileSelections(
+  playerTileX: number,
+  playerTileY: number,
+  totalHeading: number,
+  maximum: number,
+  isOpen: (tileX: number, tileY: number) => boolean,
+  random: () => number = Math.random,
+): Array<{ tileX: number; tileY: number }> {
+  const result: Array<{ tileX: number; tileY: number }> = [];
+  visitSourceSpellTileSelections(
+    playerTileX,
+    playerTileY,
+    totalHeading,
+    5,
+    3,
+    maximum,
+    isOpen,
+    random,
+    (tileX, tileY) => result.push({ tileX, tileY }),
+  );
+  return result;
 }
 
 export function sourceNpcMeleeStrikeVolume(
@@ -2063,22 +2111,24 @@ export class WorldObjects {
   ): number {
     let remaining = 0;
     for (let die = 0; die < 8; die += 1) remaining += 1 + sourceRandomModulo(random, 3);
-    const direction = camera.getWorldDirection(new THREE.Vector3());
-    const centerX = Math.floor(camera.position.x + direction.x * 5);
-    const centerY = Math.floor(-camera.position.z - direction.z * 5);
+    const totalHeading = Math.round(-camera.rotation.y / (Math.PI * 2) * 0x100) & 0xff;
     let created = 0;
-    for (let tileX = centerX - 3; tileX <= centerX + 4 && remaining > 0; tileX += 1) {
-      for (let tileY = centerY - 3; tileY <= centerY + 5 && remaining > 0; tileY += 1) {
-        const tile = tileAt(this.level, tileX, tileY);
-        if (!tile || tile.type === TileType.Solid) continue;
-        if (sourceRandomModulo(random, 59) <= remaining) continue;
+    visitSourceSpellTileSelections(
+      Math.floor(camera.position.x),
+      Math.floor(-camera.position.z),
+      totalHeading,
+      5,
+      3,
+      remaining,
+      (tileX, tileY) => tileAt(this.level, tileX, tileY)?.type !== TileType.Solid,
+      random,
+      (tileX, tileY) => {
         const itemId = 0x154 + sourceRandomModulo(random, 3);
         if (this.spawnFallingObject(itemId, tileX, tileY, random)) {
           created += 1;
-          remaining -= 1;
         }
-      }
-    }
+      },
+    );
     return created;
   }
 
@@ -2389,6 +2439,27 @@ export class WorldObjects {
       maximum,
       (tileX, tileY) => tileAt(this.level, tileX, tileY)?.type !== TileType.Solid,
       this.nextRandom,
+    );
+  }
+
+  visitSourceClass6SpellTiles(
+    worldX: number,
+    mapY: number,
+    cameraYaw: number,
+    maximum: number,
+    effect: (tileX: number, tileY: number) => void,
+  ): void {
+    const totalHeading = Math.round(-cameraYaw / (Math.PI * 2) * 0x100) & 0xff;
+    visitSourceSpellTileSelections(
+      Math.floor(worldX),
+      Math.floor(mapY),
+      totalHeading,
+      4,
+      2,
+      maximum,
+      (tileX, tileY) => tileAt(this.level, tileX, tileY)?.type !== TileType.Solid,
+      this.nextRandom,
+      effect,
     );
   }
 
@@ -3893,6 +3964,7 @@ export class WorldObjects {
       critter.object.mobile.homeY = tileY;
     }
     critter.object.heading = sourceVectorHeading(dx, dy);
+    this.callbacks?.critterMoved?.(critter.object, nextX, mapY, nextHeight);
     return true;
   }
 
@@ -3979,6 +4051,39 @@ export class WorldObjects {
     if (open) object.owner = 0;
     const encodedOpen = object.itemId >= DOOR_FIRST + 8;
     if (encodedOpen !== open) object.itemId += open ? 8 : -8;
+    return true;
+  }
+
+  setDoorOpenFromTrap(object: LevelObject, open: boolean): boolean {
+    const door = this.doorByObject.get(object);
+    if (!door || (door.target === 1) === open) return false;
+    door.target = open ? 1 : 0;
+    if (open) object.owner = 0;
+    const encodedOpen = object.itemId >= DOOR_FIRST + 8;
+    if (encodedOpen !== open) object.itemId += open ? 8 : -8;
+    return true;
+  }
+
+  teleportObject(object: LevelObject, tileX: number, tileY: number): boolean {
+    const critter = this.critters.find((candidate) => candidate.object === object);
+    const tile = tileAt(this.level, tileX, tileY);
+    if (!critter || !tile || !isPointOpen(tile, 0.5, 0.5)) return false;
+    const worldX = tileX + 0.5;
+    const mapY = tileY + 0.5;
+    const height = floorHeightAt(tile, 0.5, 0.5) * HEIGHT_SCALE;
+    const radius = (this.assets.objectProperties?.[object.itemId]?.radius ?? 0) / 8;
+    if (!this.canOccupy(worldX, mapY, height, radius, object)) return false;
+    critter.sprite.position.set(worldX, height, -mapY);
+    object.tileX = tileX;
+    object.tileY = tileY;
+    object.x = 3;
+    object.y = 3;
+    object.z = Math.round(height / HEIGHT_SCALE);
+    if (object.mobile) {
+      object.mobile.homeX = tileX;
+      object.mobile.homeY = tileY;
+    }
+    this.callbacks?.critterMoved?.(object, worldX, mapY, height);
     return true;
   }
 
@@ -4411,6 +4516,10 @@ export class WorldObjects {
     if (!tile || tile.type === TileType.Solid) return undefined;
     const listIndex = allocateLevelObjectIndex(this.level, true);
     if (listIndex === undefined) return undefined;
+    sourceRandomMask(random, 3);
+    const projectileHeading = sourceRandomMask(random, 0xff);
+    sourceRandomMask(random, 3);
+    const projectileSpeed = 1 + sourceRandomModulo(random, 3);
     const object: LevelObject = {
       listIndex,
       itemId,
@@ -4422,7 +4531,7 @@ export class WorldObjects {
       x: 3,
       y: 3,
       z: 0x6e,
-      heading: sourceRandomModulo(random, 8),
+      heading: 0,
       next: 0,
       owner: 0,
       specialLink: 1,
@@ -4446,12 +4555,12 @@ export class WorldObjects {
     this.rootsByObject.set(object, roots);
     registerLevelObject(this.level, object, true);
     linkLevelObjectToTile(this.level, object);
-    const angle = random() * Math.PI * 2;
-    const speed = (1 + sourceRandomModulo(random, 3)) * 0.2;
+    const headingVector = sourceFineHeadingVector(projectileHeading);
+    const speed = projectileSpeed * 0.2;
     this.projectiles.push({
       object,
       roots,
-      velocity: new THREE.Vector3(Math.cos(angle) * speed, 0, Math.sin(angle) * speed),
+      velocity: new THREE.Vector3(headingVector.x * speed, 0, -headingVector.mapY * speed),
       remaining: 4,
       falling: true,
     });

@@ -44,6 +44,7 @@ import {
   sourceDetectMonsterWithinRange,
   sourceDirectionalSpellTiles,
   sourceClass6SpellTileSelections,
+  sourceTremorTileSelections,
   sourceClosestNpcMeleeStrike,
   sourceSweptProjectileCollision,
   sourceCritterAttackTiming,
@@ -484,6 +485,10 @@ describe("category-specific world objects", () => {
     expect(sourceClass6SpellTileSelections(0, 0, 0, 1, () => true, () => 0)).toEqual([
       { tileX: 0, tileY: 2 },
     ]);
+    const tremorTiles = sourceTremorTileSelections(32, 32, 0, 24, () => true, () => 0);
+    expect(tremorTiles).toHaveLength(24);
+    expect(tremorTiles[0]).toEqual({ tileX: 29, tileY: 34 });
+    expect(tremorTiles.at(-1)).toEqual({ tileX: 31, tileY: 41 });
     expect(sourceVectorHeading(0, 1)).toBe(0);
     expect(sourceVectorHeading(1, 1)).toBe(1);
     expect(sourceVectorHeading(1, 0)).toBe(2);
@@ -1342,14 +1347,15 @@ describe("category-specific world objects", () => {
     camera.position.set(32.5, 3, -32.5);
     camera.rotation.set(0, 0, 0);
     const initialObjects = level.objects.length;
-    const created = world.spawnTremor(camera, () => 0.999);
+    let randomCall = 0;
+    const maximumThenMinimumRandom = (): number => randomCall++ < 8 ? 0.999 : 0;
+    const created = world.spawnTremor(camera, maximumThenMinimumRandom);
     expect(created).toBe(24);
     expect(world.projectileCount).toBe(24);
     expect(level.objects.length).toBe(initialObjects + 24);
     for (let frame = 0; frame < 100; frame += 1) world.update(0.05, camera);
     expect(world.projectileCount).toBe(0);
-    expect(level.objects.slice(initialObjects).every((object) => object.itemId === 0x156)).toBe(true);
-    expect(level.objects.slice(initialObjects).some((object) => object.tileY === 42)).toBe(true);
+    expect(level.objects.slice(initialObjects).every((object) => object.itemId === 0x154)).toBe(true);
     for (const object of level.objects.slice(initialObjects)) {
       const linkedObjects: number[] = [];
       let link = level.tiles[object.tileY * 64 + object.tileX]!.objectList;
@@ -1366,18 +1372,24 @@ describe("category-specific world objects", () => {
     const level = parseLevel(archive, 0);
     for (const tile of level.tiles) tile.type = TileType.Open;
     for (let tileY = 34; tileY <= 42; tileY += 1) {
-      level.tiles[tileY * 64 + 37]!.type = TileType.Solid;
+      level.tiles[tileY * 64 + 32]!.type = TileType.Solid;
     }
     const world = new WorldObjects(level, assets);
     const camera = new THREE.PerspectiveCamera();
     camera.position.set(32.5, 3, -32.5);
     camera.rotation.set(0, 0, 0);
     const initialObjects = level.objects.length;
-    expect(world.spawnTremor(camera, () => 0.999)).toBe(24);
+    let randomCall = 0;
+    const eastwardRandom = (): number => {
+      const call = randomCall++;
+      if (call < 8) return 0.999;
+      return (call - 8) % 6 === 3 ? 64 / 0x8000 : 0;
+    };
+    expect(world.spawnTremor(camera, eastwardRandom)).toBe(24);
     for (let frame = 0; frame < 100; frame += 1) world.update(0.05, camera);
     const boulders = level.objects.slice(initialObjects);
     expect(boulders).toHaveLength(24);
-    expect(boulders.every((object) => object.tileX < 37)).toBe(true);
+    expect(boulders.every((object) => object.tileX < 32)).toBe(true);
     expect(boulders.every((object) => level.objectTable[object.listIndex] === object)).toBe(true);
   });
 

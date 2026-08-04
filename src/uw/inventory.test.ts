@@ -9,7 +9,7 @@ import {
   type CommonObjectProperty,
 } from "./game-data";
 import { parseLevel, type LevelObject } from "./formats";
-import { PlayerInventory } from "./inventory";
+import { PlayerInventory, inventoryObjectQuantity } from "./inventory";
 
 const objectDat = (): Uint8Array => new Uint8Array(readFileSync("original/UW/DATA/OBJECTS.DAT"));
 
@@ -180,6 +180,57 @@ describe("native inventory rules", () => {
     expect(arrows.specialLink).toBe(4);
     expect(inventory.hand?.specialLink).toBe(3);
     expect(inventory.hand?.listIndex).toBeLessThan(0);
+  });
+
+  it("equips one used light in native slot order and preserves the remainder", () => {
+    const inventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30, [], {
+      allocate: () => 0x200,
+      register: () => undefined,
+      release: () => undefined,
+    });
+    const torches = object(0x91, { quantityFlag: true, specialLink: 3, quality: 20 });
+    expect(inventory.addObject(torches)).toBe("placed");
+    expect(inventory.equipOneInFirstAvailableSlot(torches, [
+      "rightShoulder",
+      "leftShoulder",
+      "rightHand",
+      "leftHand",
+    ])).toBe("rightShoulder");
+    expect(inventory.equipment.rightShoulder).toBe(torches);
+    expect(inventoryObjectQuantity(torches)).toBe(1);
+    expect(inventory.backpack[0]).toMatchObject({ listIndex: 0x200, specialLink: 2 });
+
+    for (const [slot, itemId] of [
+      ["leftShoulder", 1],
+      ["rightHand", 2],
+      ["leftHand", 3],
+    ] as const) {
+      const blocker = object(itemId);
+      expect(inventory.pickupWorld(blocker)).toBe("picked-up");
+      expect(inventory.interactEquipment(slot)).toBe("placed");
+    }
+    expect(inventory.equipOneInFirstAvailableSlot(inventory.backpack[0]!, [
+      "rightShoulder",
+      "leftShoulder",
+      "rightHand",
+      "leftHand",
+    ])).toBeUndefined();
+    expect(inventory.backpack[0]).toMatchObject({ listIndex: 0x200, specialLink: 2 });
+
+    const nestedInventory = new PlayerInventory(commonProperties(), parseObjectProperties(objectDat()), 30);
+    const sack = object(0x80);
+    const nestedTorch = object(0x91, { quality: 20 });
+    expect(nestedInventory.pickupWorld(sack, [nestedTorch])).toBe("picked-up");
+    expect(nestedInventory.interactVisible(0)).toBe("placed");
+    expect(nestedInventory.equipOneInFirstAvailableSlot(nestedTorch, [
+      "rightShoulder",
+      "leftShoulder",
+      "rightHand",
+      "leftHand",
+    ])).toBe("rightShoulder");
+    expect(nestedInventory.equipment.rightShoulder).toBe(nestedTorch);
+    expect(nestedInventory.containerItems(sack)).toEqual([]);
+    expect(sack.specialLink).toBe(0);
   });
 
   it("keeps the native object identity on the transferred side of a quantity split", () => {
@@ -353,6 +404,30 @@ describe("native inventory rules", () => {
     expect(inventory.objectByListIndex(token.listIndex)).toBe(token);
     expect(inventory.removeObject(token)).toBe(true);
     expect(inventory.objectByListIndex(token.listIndex)).toBeUndefined();
+  });
+
+  it("frees the complete carried graph for the source Armageddon spell", () => {
+    const released: number[] = [];
+    const inventory = new PlayerInventory(
+      commonProperties(),
+      parseObjectProperties(objectDat()),
+      30,
+      [],
+      {
+        allocate: () => -1,
+        register: () => undefined,
+        release: (candidate) => released.push(candidate.listIndex),
+      },
+    );
+    const sack = object(0x80);
+    const hiddenSpell = object(0x120);
+    const food = object(0xb0);
+    expect(inventory.pickupWorld(sack, [hiddenSpell, food])).toBe("picked-up");
+    inventory.clearAll();
+    expect(inventory.allObjects()).toEqual([]);
+    expect(inventory.hand).toBeUndefined();
+    expect(inventory.backpack.every((candidate) => candidate === undefined)).toBe(true);
+    expect(released).toEqual([sack.listIndex, hiddenSpell.listIndex, food.listIndex]);
   });
 
   it("applies source durability resistance and turns destroyed equipment into debris", () => {

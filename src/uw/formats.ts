@@ -40,6 +40,7 @@ export interface Level {
   wallTextureMap: number[];
   floorTextureMap: number[];
   doorTextureMap: number[];
+  terrainTypes?: number[];
   automap: Uint8Array;
   mapNotes: Array<{ text: string; x: number; y: number }>;
 }
@@ -737,6 +738,7 @@ export function parseLevel(
     wallTextureMap,
     floorTextureMap,
     doorTextureMap,
+    terrainTypes: [...terrainTypes],
     automap,
     mapNotes,
   };

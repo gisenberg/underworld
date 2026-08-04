@@ -1,7 +1,9 @@
 import {
   HEIGHT_SCALE,
   TileType,
+  allocateLevelObjectIndex,
   isLevelObjectAllocated,
+  registerLevelObject,
   releaseLevelObject,
   tileAt,
   type Level,
@@ -47,11 +49,13 @@ export interface ActivationWorld {
   isDoorOpen(object: LevelObject): boolean | undefined;
   doorMotionState?(object: LevelObject): "opening" | "closing" | "settled" | undefined;
   setDoorOpen(object: LevelObject, open: boolean): boolean;
+  setDoorOpenFromTrap?(object: LevelObject, open: boolean): boolean;
   doorAtTile(tileX: number, tileY: number): LevelObject | undefined;
   refreshObject(object: LevelObject): void;
   removeFromWorld(object: LevelObject): boolean;
   deleteObject?(object: LevelObject): boolean;
   createObject?(template: LevelObject, tileX: number, tileY: number): LevelObject | undefined;
+  teleportObject?(object: LevelObject, tileX: number, tileY: number): boolean;
   crushObject?(object: LevelObject): boolean;
   objectHeight?(itemId: number): number;
   objectRadius?(itemId: number): number;
@@ -71,6 +75,7 @@ export interface ActivationCallbacks {
   inventory?(): readonly LevelObject[];
   terrainChanged?(): void;
   damagePlayer?(amount: number, poison: boolean, damageType?: number): void;
+  damageObject?(object: LevelObject, amount: number, damageType: number): void;
   launchProjectile?(event: ProjectileTrapEvent): void;
   castSpell?(major: number, minor: number, trap: LevelObject): void;
   doTrap?(action: number, owner: number, trap: LevelObject): void;
@@ -114,6 +119,7 @@ export function createActivationState(): ActivationState {
 interface ActivationContext {
   source?: LevelObject;
   origin?: LevelObject;
+  triggeredObject?: LevelObject;
   triggerX: number;
   triggerY: number;
   state: number;
@@ -147,6 +153,7 @@ export function isKey(object: LevelObject): boolean {
 
 export class ActivationSystem {
   private readonly activeMoveTriggers = new Set<number>();
+  private readonly activeObjectMoveTriggers = new Map<number, Set<number>>();
   private readonly dynamicObjects = new Map<number, LevelObject>();
 
   constructor(
@@ -280,6 +287,7 @@ export class ActivationSystem {
     object: LevelObject,
     switchOn?: boolean,
     searchSkillOverride?: number,
+    triggeredObject?: LevelObject,
   ): boolean {
     if (
       object.quantityFlag &&
@@ -319,6 +327,7 @@ export class ActivationSystem {
         this.activate(linked, {
           source: object,
           origin: object,
+          triggeredObject,
           triggerX: linked.quality,
           triggerY: linked.owner,
           state: linked.flags,
@@ -329,6 +338,7 @@ export class ActivationSystem {
         this.activate(linked, {
           source: object,
           origin: object,
+          triggeredObject,
           triggerX: object.tileX,
           triggerY: object.tileY,
           state: linked.flags,
@@ -397,6 +407,39 @@ export class ActivationSystem {
         this.activeMoveTriggers.delete(trigger.listIndex);
       }
     }
+  }
+
+  updateObjectPosition(object: LevelObject, worldX: number, mapY: number, baseHeight: number): void {
+    let active = this.activeObjectMoveTriggers.get(object.listIndex);
+    if (!active) {
+      active = new Set<number>();
+      this.activeObjectMoveTriggers.set(object.listIndex, active);
+    }
+    for (const trigger of this.level.objects) {
+      if (
+        trigger.itemId !== TRIGGER_FIRST || !trigger.enchanted ||
+        (trigger.flags & 4) === 0
+      ) continue;
+      const triggerX = trigger.tileX + (trigger.x + 0.5) / 8;
+      const triggerY = trigger.tileY + (trigger.y + 0.5) / 8;
+      const triggerHeight = trigger.z * HEIGHT_SCALE;
+      const distance = Math.hypot(triggerX - worldX, triggerY - mapY, triggerHeight - baseHeight);
+      if (distance < 0.5) {
+        if (!active.has(trigger.listIndex)) {
+          active.add(trigger.listIndex);
+          this.activate(trigger, {
+            origin: trigger,
+            triggeredObject: object,
+            triggerX: trigger.quality,
+            triggerY: trigger.owner,
+            state: trigger.flags,
+          }, new Set());
+        }
+      } else {
+        active.delete(trigger.listIndex);
+      }
+    }
+    if (active.size === 0) this.activeObjectMoveTriggers.delete(object.listIndex);
   }
 
   isInactive(object: LevelObject): boolean {
@@ -496,6 +539,7 @@ export class ActivationSystem {
       this.activate(target, {
         source: trigger,
         origin: context.origin ?? context.source ?? trigger,
+        triggeredObject: context.triggeredObject,
         triggerX: trigger.quality,
         triggerY: trigger.owner,
         state: trigger.flags,
@@ -513,19 +557,29 @@ export class ActivationSystem {
         // The executable performs this roll before every damage trap even though
         // the computed auxiliary argument is ignored by DamageTrap_ovr107_CB2.
         this.callbacks.random?.();
-        if (trap.owner !== 0) this.callbacks.damagePlayer?.(trap.quality, true);
+        if (context.triggeredObject) {
+          this.callbacks.damageObject?.(context.triggeredObject, trap.quality, 4);
+        } else if (trap.owner !== 0) this.callbacks.damagePlayer?.(trap.quality, true);
         else this.callbacks.damagePlayer?.(trap.quality, false, 4);
         break;
       }
-      case TELEPORT_TRAP:
-        this.callbacks.teleport({
-          levelIndex: trap.z === 0 ? this.level.index : trap.z - 1,
-          tileX: trap.quality,
-          tileY: trap.owner,
-          heading: undefined,
-          dropFromAbove: false,
-        });
+      case TELEPORT_TRAP: {
+        const levelIndex = trap.z === 0 ? this.level.index : trap.z - 1;
+        if (context.triggeredObject) {
+          if (levelIndex === this.level.index) {
+            this.world.teleportObject?.(context.triggeredObject, trap.quality, trap.owner);
+          }
+        } else {
+          this.callbacks.teleport({
+            levelIndex,
+            tileX: trap.quality,
+            tileY: trap.owner,
+            heading: undefined,
+            dropFromAbove: false,
+          });
+        }
         break;
+      }
       case ARROW_TRAP:
         this.callbacks.launchProjectile?.({
           itemId: (trap.quality << 5) | trap.owner,
@@ -567,7 +621,9 @@ export class ActivationSystem {
         this.activateTerrainTrap(trap, context);
         break;
       case SPELL_TRAP:
-        this.callbacks.castSpell?.(trap.quality, trap.owner, trap);
+        if (this.spellTrapCanCast(trap, context)) {
+          this.callbacks.castSpell?.(trap.quality, trap.owner, trap);
+        }
         break;
       case CREATE_OBJECT_TRAP:
         this.activateCreateObjectTrap(trap, context);
@@ -575,22 +631,34 @@ export class ActivationSystem {
         break;
       case DOOR_TRAP:
         this.activateDoorTrap(trap, context);
+        followLink = false;
         break;
       case WARD_TRAP:
       case TELL_TRAP:
+        followLink = false;
+        break;
       case COMBINATION_TRAP:
         break;
       case DELETE_OBJECT_TRAP: {
         const target = this.objectAt(trap.specialLink);
-        if (target) this.deleteObjectRecord(target);
+        if (target) {
+          if (!target.quantityFlag && target.specialLink !== 0) {
+            this.clearLinkedList(target.specialLink, new Set());
+          }
+          this.deleteObjectRecord(target);
+        }
         followLink = false;
         break;
       }
       case INVENTORY_TRAP: {
         const itemId = ((trap.quality & 0x3f) << 5) | (trap.owner & 0x3f);
         const found = (this.callbacks.inventory?.() ?? []).find((item) => item.itemId === itemId);
-        const quantity = found?.quantityFlag && !found.enchanted ? Math.max(1, found.specialLink) : 1;
-        followLink = found !== undefined && (trap.z === 0 || quantity >= trap.z);
+        followLink = found !== undefined && (
+          trap.z === 0 ||
+          !found.quantityFlag ||
+          (found.specialLink & 0x200) !== 0 ||
+          found.specialLink >= trap.z
+        );
         break;
       }
       case SET_VARIABLE_TRAP:
@@ -622,16 +690,44 @@ export class ActivationSystem {
   private activateDoorTrap(trap: LevelObject, context: ActivationContext): void {
     const door = this.world.doorAtTile(context.triggerX, context.triggerY);
     if (!door) return;
-    const lock = this.lockForObject(door);
-    if (trap.quality === 1) {
-      if (lock) lock.flags &= ~1;
-      this.world.setDoorOpen(door, true);
-    } else if (trap.quality === 2) {
-      this.world.setDoorOpen(door, false);
-      if (lock) lock.flags |= 1;
-    } else if (trap.quality === 3) {
-      this.world.setDoorOpen(door, !(this.world.isDoorOpen(door) ?? false));
+    const oldLock = this.lockForObject(door);
+    if (oldLock) this.deleteObjectRecord(oldLock);
+    if (!trap.quantityFlag && trap.specialLink !== 0) {
+      const template = this.objectAt(trap.specialLink);
+      const listIndex = template ? allocateLevelObjectIndex(this.level, false) : undefined;
+      if (template && listIndex !== undefined) {
+        const lock: LevelObject = {
+          ...template,
+          listIndex,
+          next: door.specialLink,
+          mobile: undefined,
+          sourceSpell: template.sourceSpell ? { ...template.sourceSpell } : undefined,
+          sourceDamageTrap: template.sourceDamageTrap ? { ...template.sourceDamageTrap } : undefined,
+        };
+        registerLevelObject(this.level, lock, false);
+        door.specialLink = listIndex;
+      }
     }
+    const open = trap.quality === 1
+      ? true
+      : trap.quality === 2
+        ? false
+        : trap.quality === 3
+          ? !(this.world.isDoorOpen(door) ?? false)
+          : undefined;
+    if (open === undefined) return;
+    const changed = this.world.setDoorOpenFromTrap?.(door, open) ?? this.world.setDoorOpen(door, open);
+    if (!changed) return;
+    if (open) this.notify("open", door, undefined, undefined, context.triggeredObject);
+    this.callbacks.playSound?.((door.itemId & 7) === 6 ? 20 : 11, door);
+  }
+
+  private spellTrapCanCast(trap: LevelObject, context: ActivationContext): boolean {
+    if (trap.quality <= 0x0b) {
+      return tileAt(this.level, context.triggerX, context.triggerY)?.magicDisabled !== true;
+    }
+    if (this.level.index === 8) return false;
+    return tileAt(this.level, trap.tileX, trap.tileY)?.magicDisabled !== true;
   }
 
   private activatePlatformTrap(trap: LevelObject, context: ActivationContext): void {
@@ -745,7 +841,7 @@ export class ActivationSystem {
   }
 
   private activateTerrainTrap(trap: LevelObject, context: ActivationContext): void {
-    const textureIndex = (trap.quality >> 1) & 0x0f;
+    const textureIndex = (trap.quality & 0x3f) >> 1;
     const encodedType = ((trap.heading & 7) << 1) | (trap.quality & 1);
     const floorHeightIndex = trap.z >> 3;
     for (let offsetX = 0; offsetX <= trap.x; offsetX += 1) {
@@ -755,9 +851,15 @@ export class ActivationSystem {
         const tile = tileAt(this.level, tileX, tileY);
         if (!tile) continue;
         if (encodedType <= TileType.SlopeW) tile.type = encodedType as TileType;
-        if (floorHeightIndex <= 0x0e) this.setTileFloorHeight(tileX, tileY, floorHeightIndex << 3);
+        if (floorHeightIndex <= 0x0d) this.setTileFloorHeight(tileX, tileY, floorHeightIndex << 3);
         if (textureIndex < this.level.floorTextureMap.length) {
           tile.floorTexture = this.level.floorTextureMap[textureIndex]!;
+          const terrainType = this.level.terrainTypes?.[tile.floorTexture];
+          if (terrainType !== undefined) {
+            tile.terrainType = terrainType;
+            tile.isWater = [0x10, 0x40, 72, 80, 88, 96].includes(terrainType);
+            tile.isLava = terrainType === 0x20 || terrainType === 0x80;
+          }
         }
         if (trap.owner < this.level.wallTextureMap.length) {
           tile.wallTexture = this.level.wallTextureMap[trap.owner]!;
@@ -908,7 +1010,6 @@ export class ActivationSystem {
 
   private checkVariableTrap(trap: LevelObject): boolean {
     const expected = this.variableTrapValue(trap);
-    if (trap.z === 0) return this.state.bitVariables.has(expected);
     let actual = 0;
     for (let index = trap.z; index <= trap.z + trap.heading; index += 1) {
       const value = this.state.variables[index] ?? 0;
@@ -919,7 +1020,7 @@ export class ActivationSystem {
   }
 
   private variableTrapValue(trap: LevelObject): number {
-    return ((trap.quality & 0x3f) << 8) | ((trap.owner & 0x1f) << 3) | (trap.y & 7);
+    return ((trap.quality & 0x3f) << 8) | ((trap.owner & 0x3f) << 3) | (trap.y & 7);
   }
 
   private removeTrapChain(trap: LevelObject, removing = new Set<number>()): void {
@@ -1000,6 +1101,7 @@ export class ActivationSystem {
 
   private deleteObjectRecord(object: LevelObject): void {
     this.activeMoveTriggers.delete(object.listIndex);
+    this.activeObjectMoveTriggers.delete(object.listIndex);
     this.dynamicObjects.delete(object.listIndex);
     if (this.world.deleteObject) this.world.deleteObject(object);
     else this.world.removeFromWorld(object);

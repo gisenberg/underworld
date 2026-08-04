@@ -23,6 +23,7 @@ import {
   sourceExplicitKeyAction,
   isSourceSpikedDoor,
   sourceGlowingRockRecipient,
+  sourceGlowingRockCombinedQuantity,
   sourceObjectAllowsUseSpell,
   sourceHeadFoodEffect,
   sourceFoodTasteStringIndex,
@@ -45,6 +46,7 @@ import {
   sourceGronkDoorOpenState,
   sourceRaceAttitudeApplies,
   sourceConversationStackTarget,
+  sourceObjectGraphContainsItem,
   sourceTextureLookStringIndex,
   sourceIncenseVision,
   sourceRockHammerFragment,
@@ -55,6 +57,9 @@ import {
   sourceObjectSpellDefinition,
   sourceMagicObjectCastTiming,
   sourceLightQualityDecrement,
+  sourceFountainUseStringIndex,
+  sourceAnimatedFountainTarget,
+  sourceUsePostProcessing,
   SOURCE_HALLUCINATION_DURATION,
   sourceMaintainedSpellCount,
   sourceSpellStabilityStringIndex,
@@ -84,6 +89,9 @@ describe("UW1 weapon presentation", () => {
     expect(sourceLightQualityDecrement(1, 24, 10)).toBe(0);
     expect(sourceLightQualityDecrement(2 * 0xb4, 0, 10)).toBe(37);
     expect(sourceLightQualityDecrement(2 * 0xb4, 0, 0)).toBe(0);
+    expect(sourceFountainUseStringIndex()).toBe(237);
+    expect(sourceFountainUseStringIndex(3)).toBe(237);
+    expect(sourceFountainUseStringIndex(4)).toBe(249);
   });
 
   it("turns manually cancelled Fly and Levitate effects into Slow Fall", () => {
@@ -172,6 +180,29 @@ describe("UW1 weapon presentation", () => {
   });
 });
 
+describe("UW1 direct-use object routing", () => {
+  it("matches the executable's generic post-use suppression classes", () => {
+    expect(sourceUsePostProcessing(0x90)).toBe("generic");
+    expect(sourceUsePostProcessing(0x98)).toBe("none");
+    expect(sourceUsePostProcessing(0x9f)).toBe("none");
+    expect(sourceUsePostProcessing(0xb0)).toBe("food-handler");
+    expect(sourceUsePostProcessing(0xbb)).toBe("food-handler");
+    expect(sourceUsePostProcessing(0x12e)).toBe("generic");
+    expect(sourceUsePostProcessing(0x130)).toBe("none");
+  });
+
+  it("follows only the animated fountain's exact next-object edge", () => {
+    const animation = { itemId: 0x1c9, listIndex: 4, next: 7 } as LevelObject;
+    const fountain = { itemId: 0x12e, listIndex: 7 } as LevelObject;
+    const table: Array<LevelObject | undefined> = [];
+    table[7] = fountain;
+    expect(sourceAnimatedFountainTarget(animation, table)).toBe(fountain);
+    expect(sourceAnimatedFountainTarget({ ...animation, next: 0 }, table)).toBeUndefined();
+    table[7] = { itemId: 0x12f, listIndex: 7 } as LevelObject;
+    expect(sourceAnimatedFountainTarget(animation, table)).toBeUndefined();
+  });
+});
+
 describe("UW1 transparent cutscene composition", () => {
   it("retains the prior image beneath palette index 255", () => {
     expect([...compositeCutsceneFrame(
@@ -245,12 +276,16 @@ describe("UW1 source object-use rules", () => {
     expect(isSourceSpikedDoor({ itemId: 0x157, owner: 63 } as LevelObject)).toBe(false);
   });
 
-  it("prefers carried zanium but falls back to the native cursor-hand recipient", () => {
-    const hand = { itemId: 0x10, specialLink: 0 } as LevelObject;
-    const zanium = { itemId: 0x129, specialLink: 2 } as LevelObject;
-    expect(sourceGlowingRockRecipient([hand, zanium], hand)).toBe(zanium);
-    expect(sourceGlowingRockRecipient([hand], hand)).toBe(hand);
+  it("prefers cursor-hand zanium, searches nested inventory, and merges full source quantities", () => {
+    const ordinaryHand = { itemId: 0x10, specialLink: 0 } as LevelObject;
+    const handZanium = { itemId: 0x129, quantityFlag: true, specialLink: 2 } as LevelObject;
+    const carriedZanium = { itemId: 0x129, quantityFlag: true, specialLink: 4 } as LevelObject;
+    const usedZanium = { itemId: 0x129, quantityFlag: true, specialLink: 3 } as LevelObject;
+    expect(sourceGlowingRockRecipient([carriedZanium, handZanium], handZanium)).toBe(handZanium);
+    expect(sourceGlowingRockRecipient([ordinaryHand, carriedZanium], ordinaryHand)).toBe(carriedZanium);
+    expect(sourceGlowingRockRecipient([ordinaryHand], ordinaryHand)).toBeUndefined();
     expect(sourceGlowingRockRecipient([], undefined)).toBeUndefined();
+    expect(sourceGlowingRockCombinedQuantity(carriedZanium, usedZanium)).toBe(7);
   });
 
   it("limits the native general use-spell fallback to object classes two through four", () => {
@@ -562,6 +597,43 @@ describe("UW1 source object-use rules", () => {
     expect(intrinsicSpell.next).toBe(0);
   });
 
+  it("finds a moonstone recursively inside the object graph used by pickup and hand release", () => {
+    const makeObject = (
+      listIndex: number,
+      itemId: number,
+      overrides: Partial<LevelObject> = {},
+    ): LevelObject => ({
+      listIndex,
+      itemId,
+      flags: 0,
+      enchanted: false,
+      doorDirection: false,
+      tileX: 0,
+      tileY: 0,
+      x: 0,
+      y: 0,
+      z: 0,
+      heading: 0,
+      next: 0,
+      owner: 0,
+      specialLink: 0,
+      quality: 0,
+      hidden: false,
+      quantityFlag: false,
+      ...overrides,
+    });
+    const outer = makeObject(300, 0x80, { specialLink: 301 });
+    const ordinary = makeObject(301, 0x90, { next: 302 });
+    const inner = makeObject(302, 0x82, { specialLink: 303 });
+    const moonstone = makeObject(303, 0x126);
+    const table: Array<LevelObject | undefined> = new Array(0x400);
+    for (const object of [outer, ordinary, inner, moonstone]) table[object.listIndex] = object;
+    expect(sourceObjectGraphContainsItem(outer, table, 0x126)).toBe(true);
+    expect(sourceObjectGraphContainsItem(ordinary, table, 0x126)).toBe(false);
+    outer.quantityFlag = true;
+    expect(sourceObjectGraphContainsItem(outer, table, 0x126)).toBe(false);
+  });
+
   it("applies two d8 of leech damage without reducing vitality below three", () => {
     expect(sourceLeechVitality(30, () => 0)).toBe(28);
     expect(sourceLeechVitality(30, () => 0.999)).toBe(14);
@@ -606,6 +678,13 @@ describe("UW1 source object-use rules", () => {
       minor: 68,
       name: "Water Walk",
     })).toMatchObject({ target: "duration", effect: "water-walk" });
+    expect(sourceObjectSpellDefinition({
+      kind: "runic",
+      index: 6,
+      major: 3,
+      minor: 1,
+      name: "Curse",
+    })).toMatchObject({ target: "duration", effect: "luck" });
   });
 
   it("uses the source 0x2FD carried-magic reuse timer", () => {
@@ -694,7 +773,7 @@ describe("UW1 source object-use rules", () => {
     const strengthenDoor = UW1_SPELLS.find((spell) => spell.effect === "strengthen-door")!;
     expect(sourceSpellTargetingCursor(magicArrow)).toBe(9);
     expect(sourceSpellTargetingCursor(poison)).toBeUndefined();
-    expect(sourceSpellTargetingCursor(strengthenDoor)).toBeUndefined();
+    expect(sourceSpellTargetingCursor(strengthenDoor)).toBe(10);
   });
 
   it("places Flame Wind in the source cross four tiles ahead", () => {

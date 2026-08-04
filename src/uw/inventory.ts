@@ -412,6 +412,29 @@ export class PlayerInventory {
     return this.equipment[slot];
   }
 
+  equipOneInFirstAvailableSlot(
+    object: LevelObject,
+    slots: readonly EquipmentSlot[],
+  ): EquipmentSlot | undefined {
+    const quantity = inventoryObjectQuantity(object);
+    if (quantity === 1) {
+      const currentSlot = slots.find((slot) => this.equipment[slot] === object);
+      if (currentSlot) return currentSlot;
+    }
+    const destination = slots.find((slot) => (
+      this.equipment[slot] === undefined && this.itemFitsEquipment(object, slot)
+    ));
+    if (!destination) return undefined;
+    const removed = quantity > 1
+      ? this.splitPlayerTransferQuantity(object, 1)
+      : this.removeObject(object);
+    if (!removed) return undefined;
+    this.equipment[destination] = object;
+    object.next = 0;
+    this.syncSourceLinks();
+    return destination;
+  }
+
   takeVisibleQuantity(pageIndex: number, quantity: number): InventoryResult {
     if (this.held || pageIndex < 0 || pageIndex >= 8) return this.held ? "hand-occupied" : "empty";
     const object = this.visibleObject(pageIndex);
@@ -536,6 +559,18 @@ export class PlayerInventory {
     this.syncSourceLinks();
     const minimumListIndex = objects.reduce((minimum, object) => Math.min(minimum, object.listIndex), 0);
     PlayerInventory.nextSyntheticObjectIndex = Math.min(PlayerInventory.nextSyntheticObjectIndex, minimumListIndex - 1);
+  }
+
+  clearAll(): void {
+    this.restore({
+      objects: [],
+      backpack: new Array(this.backpack.length).fill(null),
+      equipment: {},
+      held: null,
+      contents: [],
+      openContainers: [],
+      scrollOffset: 0,
+    });
   }
 
   objectByListIndex(listIndex: number): LevelObject | undefined {
