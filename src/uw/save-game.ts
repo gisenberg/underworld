@@ -593,13 +593,17 @@ export function encodeUw1LevelArchive(template: Uint8Array, levels: readonly Lev
 
 const UW1_ACTIVE_EFFECT_IDS: Readonly<Record<string, number>> = {
   light: 0x03,
+  leap: 0x11,
   "resist-blows": 0x22,
+  "thick-skin": 0x23,
   stealth: 0x32,
   "slow-fall": 0x12,
   conceal: 0x33,
   "night-vision": 0x05,
   speed: 0xb2,
   levitate: 0x13,
+  "water-walk": 0x14,
+  luck: 0x31,
   "resist-fire": 0x36,
   "missile-protection": 0x35,
   daylight: 0x06,
@@ -807,9 +811,9 @@ export function browserSaveToUw1PlayerDat(
   const playerDat = decodeUw1PlayerDat(cryptUw1PlayerDat(decodedHeader));
   const inventory = browserInventoryToUw1(save.interaction.inventory);
   const player = save.player;
-  const activeSpellEffects = player.spellEffects.flatMap(([effect, remaining]) => {
+  const activeSpellEffects = save.interaction.activeSpellEffects.flatMap(([effect, remaining]) => {
     const effectId = UW1_ACTIVE_EFFECT_IDS[effect];
-    return effectId === undefined || remaining <= 0
+    return effect === "hallucination" || effectId === undefined || remaining <= 0
       ? []
       : [{
         effectId,

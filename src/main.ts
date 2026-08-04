@@ -247,9 +247,6 @@ async function start(): Promise<void> {
   scene.background = new THREE.Color(0x000000);
   const camera = new THREE.PerspectiveCamera(90, VIEW_WIDTH / VIEW_HEIGHT, 0.015, 9);
   configureSourceCameraProjection(camera, VIEW_WIDTH, VIEW_HEIGHT);
-  const headLight = new THREE.PointLight(0xffffff, 3, 8, 1);
-  camera.add(headLight);
-  scene.add(new THREE.AmbientLight(0xffffff, 0.18));
   scene.add(camera);
   const renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: "high-performance" });
   renderer.setPixelRatio(1);
@@ -674,8 +671,6 @@ async function start(): Promise<void> {
         return result;
       },
       lightChanged: (brightness, monochrome = false) => {
-        headLight.intensity = 3 + brightness * 0.8;
-        headLight.distance = 8 + brightness;
         paletteLighting.setLightProfile(brightness);
         paletteLighting.setMonochrome(monochrome);
         view.dataset.lightProfile = String(brightness);

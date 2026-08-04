@@ -84,8 +84,8 @@ function sourceSpellStability(stabilityClass: number, random: () => number): num
     for (let die = 0; die < count; die += 1) total += 1 + sourceRandomModulo(random, sides);
     return total;
   };
-  if (stabilityClass === 0x80) return roll(3, 24);
-  if (stabilityClass === 0x40) return roll(2, 8);
+  if (stabilityClass === 0x80) return roll(3, 20) + 24;
+  if (stabilityClass === 0x40) return roll(2, 8) + 6;
   if (stabilityClass === 1) return 1;
   return stabilityClass === 0 ? roll(2, 3) : 0;
 }
@@ -125,7 +125,8 @@ export function spellCastResult(
   if (!definition) return "not-a-spell";
   if (Math.ceil(characterLevel / 2) < definition.circle) return "level";
   if (mana < definition.circle * 3) return "mana";
-  const score = castingSkill - definition.circle * 3 + Math.max(0, Math.min(30, Math.floor(roll)));
+  const score = castingSkill + 5 - definition.circle * 2 +
+    Math.max(0, Math.min(30, Math.floor(roll)));
   if (score <= 2) return "backfire";
   if (score <= 15) return "failure";
   return "success";

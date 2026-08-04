@@ -62,6 +62,8 @@ import {
   sourceUsePostProcessing,
   SOURCE_HALLUCINATION_DURATION,
   sourceMaintainedSpellCount,
+  sourceAddActiveSpellSlot,
+  sourceActiveSpellDuration,
   sourceSpellStabilityStringIndex,
   sourceSilverSeedTerrain,
   sourceShrineSkillIncrease,
@@ -98,6 +100,17 @@ describe("UW1 weapon presentation", () => {
     expect(sourceManualSpellCancellation("fly", 42)).toEqual({ effect: "slow-fall", remaining: 42 });
     expect(sourceManualSpellCancellation("levitate", 17)).toEqual({ effect: "slow-fall", remaining: 17 });
     expect(sourceManualSpellCancellation("speed", 42)).toBeUndefined();
+  });
+
+  it("retains three ordered native spell slots including duplicate effects", () => {
+    const slots: Array<[string, number]> = [];
+    expect(sourceAddActiveSpellSlot(slots, "light", 42)).toBe(true);
+    expect(sourceAddActiveSpellSlot(slots, "light", 84)).toBe(true);
+    expect(sourceAddActiveSpellSlot(slots, "speed", 63)).toBe(true);
+    expect(sourceAddActiveSpellSlot(slots, "fly", 21)).toBe(false);
+    expect(slots).toEqual([["light", 42], ["light", 84], ["speed", 63]]);
+    expect(sourceActiveSpellDuration(slots, "light")).toBe(84);
+    expect(sourceActiveSpellDuration(slots.slice(0, 1), "light")).toBe(42);
   });
 
   it("ends a pending target spell when its source cursor clicks no object", () => {

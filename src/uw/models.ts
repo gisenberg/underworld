@@ -9,6 +9,8 @@ export interface ModelVertex {
 export interface ModelTriangle {
   vertices: [ModelVertex, ModelVertex, ModelVertex];
   colorIndex: number;
+  faceKind: "palette" | "texture" | "tmap";
+  textureNumber?: number;
 }
 
 export interface BuiltInModel {
@@ -81,10 +83,21 @@ function cloneVertex(position: ModelVertex, u = 0, v = 0): ModelVertex {
   return { x: position.x, y: position.y, z: position.z, u, v };
 }
 
-function addPolygon(triangles: ModelTriangle[], vertices: ModelVertex[], colorIndex: number): void {
+function addPolygon(
+  triangles: ModelTriangle[],
+  vertices: ModelVertex[],
+  colorIndex: number,
+  faceKind: ModelTriangle["faceKind"],
+  textureNumber?: number,
+): void {
   if (vertices.length < 3) return;
   for (let index = 1; index < vertices.length - 1; index += 1) {
-    triangles.unshift({ vertices: [vertices[0]!, vertices[index]!, vertices[index + 1]!], colorIndex });
+    triangles.unshift({
+      vertices: [vertices[0]!, vertices[index]!, vertices[index + 1]!],
+      colorIndex,
+      faceKind,
+      ...(textureNumber === undefined ? {} : { textureNumber }),
+    });
   }
 }
 
@@ -171,20 +184,20 @@ function parseNode(
       const count = reader.word();
       const polygon: ModelVertex[] = [];
       for (let index = 0; index < count; index += 1) polygon.push(cloneVertex(requireVertex(vertices, reader.vertexNumber())));
-      addPolygon(triangles, polygon, color);
+      addPolygon(triangles, polygon, color, "palette");
     } else if (command === 0x00a8 || command === 0x00b4 || command === 0x00ce) {
-      if (command === 0x00a8) reader.word();
+      const textureNumber = command === 0x00a8 ? reader.word() : undefined;
       const count = reader.word();
       const polygon: ModelVertex[] = [];
       for (let index = 0; index < count; index += 1) {
         polygon.push(cloneVertex(requireVertex(vertices, reader.vertexNumber()), reader.textureCoordinate(), reader.textureCoordinate()));
       }
-      addPolygon(triangles, polygon, color);
+      addPolygon(triangles, polygon, color, command === 0x00a8 ? "texture" : "tmap", textureNumber);
     } else if (command === 0x00a0) {
-      reader.word();
+      const textureNumber = reader.word();
       const coordinates = [[0, 0], [1, 0], [1, 1], [0, 1]] as const;
       const polygon = coordinates.map(([u, v]) => cloneVertex(requireVertex(vertices, reader.byte()), u, v));
-      addPolygon(triangles, polygon, color);
+      addPolygon(triangles, polygon, color, "texture", textureNumber);
     } else if (command === 0x0006 || command === 0x000c || command === 0x000e || command === 0x0010) {
       if (command === 0x0006) { reader.fixed(); reader.fixed(); }
       for (let index = 0; index < 4; index += 1) reader.fixed();

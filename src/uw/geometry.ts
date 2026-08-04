@@ -15,6 +15,7 @@ type Point = [x: number, y: number, height: number];
 interface Bucket {
   positions: number[];
   uvs: number[];
+  sourceTiles: number[];
 }
 
 export interface LevelMeshes {
@@ -25,7 +26,7 @@ export interface LevelMeshes {
 function bucketFor(buckets: Map<string, Bucket>, key: string): Bucket {
   let bucket = buckets.get(key);
   if (!bucket) {
-    bucket = { positions: [], uvs: [] };
+    bucket = { positions: [], uvs: [], sourceTiles: [] };
     buckets.set(key, bucket);
   }
   return bucket;
@@ -39,11 +40,14 @@ function appendTriangle(
   uvA: [number, number],
   uvB: [number, number],
   uvC: [number, number],
+  tileX: number,
+  tileY: number,
 ): void {
   for (const [x, mapY, height] of [a, b, c]) {
     bucket.positions.push(x, height * HEIGHT_SCALE, -mapY);
   }
   bucket.uvs.push(...uvA, ...uvB, ...uvC);
+  bucket.sourceTiles.push(tileX, tileY, tileX, tileY, tileX, tileY);
 }
 
 function appendQuad(
@@ -56,9 +60,11 @@ function appendQuad(
   uvB: [number, number] = [1, 0],
   uvC: [number, number] = [1, 1],
   uvD: [number, number] = [0, 1],
+  tileX = 0,
+  tileY = 0,
 ): void {
-  appendTriangle(bucket, a, b, c, uvA, uvB, uvC);
-  appendTriangle(bucket, a, c, d, uvA, uvC, uvD);
+  appendTriangle(bucket, a, b, c, uvA, uvB, uvC, tileX, tileY);
+  appendTriangle(bucket, a, c, d, uvA, uvC, uvD, tileX, tileY);
 }
 
 function edge(tile: Tile, side: Side, x: number, y: number): [Point, Point] {
@@ -127,7 +133,15 @@ function sideIsAbsentOnDiagonal(type: TileType, side: Side): boolean {
   );
 }
 
-function appendWall(bucket: Bucket, bottomA: Point, bottomB: Point, topA: number, topB: number): void {
+function appendWall(
+  bucket: Bucket,
+  bottomA: Point,
+  bottomB: Point,
+  topA: number,
+  topB: number,
+  tileX: number,
+  tileY: number,
+): void {
   const vA = (CEILING_HEIGHT - bottomA[2]) / 32;
   const vB = (CEILING_HEIGHT - bottomB[2]) / 32;
   const vTopB = (CEILING_HEIGHT - topB) / 32;
@@ -142,6 +156,8 @@ function appendWall(bucket: Bucket, bottomA: Point, bottomB: Point, topA: number
     [1, vB],
     [1, vTopB],
     [0, vTopA],
+    tileX,
+    tileY,
   );
 }
 
@@ -166,35 +182,121 @@ function appendFloorAndCeiling(buckets: Map<string, Bucket>, tile: Tile, x: numb
   }
 
   if (tile.type === TileType.DiagonalSE) {
-    appendTriangle(floor, sw, se, ne, [0, 0], [1, 0], [1, 1]);
-    appendTriangle(ceiling, [x, y, CEILING_HEIGHT], [x + 1, y + 1, CEILING_HEIGHT], [x + 1, y, CEILING_HEIGHT], [0, 0], [1, 1], [1, 0]);
+    appendTriangle(floor, sw, se, ne, [0, 0], [1, 0], [1, 1], x, y);
+    appendTriangle(
+      ceiling,
+      [x, y, CEILING_HEIGHT],
+      [x + 1, y + 1, CEILING_HEIGHT],
+      [x + 1, y, CEILING_HEIGHT],
+      [0, 0],
+      [1, 1],
+      [1, 0],
+      x,
+      y,
+    );
   } else if (tile.type === TileType.DiagonalSW) {
-    appendTriangle(floor, sw, se, nw, [0, 0], [1, 0], [0, 1]);
-    appendTriangle(ceiling, [x, y, CEILING_HEIGHT], [x, y + 1, CEILING_HEIGHT], [x + 1, y, CEILING_HEIGHT], [0, 0], [0, 1], [1, 0]);
+    appendTriangle(floor, sw, se, nw, [0, 0], [1, 0], [0, 1], x, y);
+    appendTriangle(
+      ceiling,
+      [x, y, CEILING_HEIGHT],
+      [x, y + 1, CEILING_HEIGHT],
+      [x + 1, y, CEILING_HEIGHT],
+      [0, 0],
+      [0, 1],
+      [1, 0],
+      x,
+      y,
+    );
   } else if (tile.type === TileType.DiagonalNW) {
-    appendTriangle(floor, sw, ne, nw, [0, 0], [1, 1], [0, 1]);
-    appendTriangle(ceiling, [x, y, CEILING_HEIGHT], [x, y + 1, CEILING_HEIGHT], [x + 1, y + 1, CEILING_HEIGHT], [0, 0], [0, 1], [1, 1]);
+    appendTriangle(floor, sw, ne, nw, [0, 0], [1, 1], [0, 1], x, y);
+    appendTriangle(
+      ceiling,
+      [x, y, CEILING_HEIGHT],
+      [x, y + 1, CEILING_HEIGHT],
+      [x + 1, y + 1, CEILING_HEIGHT],
+      [0, 0],
+      [0, 1],
+      [1, 1],
+      x,
+      y,
+    );
   } else if (tile.type === TileType.DiagonalNE) {
-    appendTriangle(floor, nw, se, ne, [0, 1], [1, 0], [1, 1]);
-    appendTriangle(ceiling, [x, y + 1, CEILING_HEIGHT], [x + 1, y + 1, CEILING_HEIGHT], [x + 1, y, CEILING_HEIGHT], [0, 1], [1, 1], [1, 0]);
+    appendTriangle(floor, nw, se, ne, [0, 1], [1, 0], [1, 1], x, y);
+    appendTriangle(
+      ceiling,
+      [x, y + 1, CEILING_HEIGHT],
+      [x + 1, y + 1, CEILING_HEIGHT],
+      [x + 1, y, CEILING_HEIGHT],
+      [0, 1],
+      [1, 1],
+      [1, 0],
+      x,
+      y,
+    );
   } else {
-    appendQuad(floor, sw, se, ne, nw);
+    appendQuad(floor, sw, se, ne, nw, [0, 0], [1, 0], [1, 1], [0, 1], x, y);
     appendQuad(
       ceiling,
       [x, y, CEILING_HEIGHT],
       [x, y + 1, CEILING_HEIGHT],
       [x + 1, y + 1, CEILING_HEIGHT],
       [x + 1, y, CEILING_HEIGHT],
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+      x,
+      y,
     );
   }
 }
 
 function appendTileWalls(buckets: Map<string, Bucket>, level: Level, tile: Tile, x: number, y: number): void {
   const walls = bucketFor(buckets, `w:${tile.wallTexture}`);
-  if (tile.type === TileType.DiagonalSE) appendWall(walls, [x, y, tile.floorHeight], [x + 1, y + 1, tile.floorHeight], CEILING_HEIGHT, CEILING_HEIGHT);
-  if (tile.type === TileType.DiagonalSW) appendWall(walls, [x, y + 1, tile.floorHeight], [x + 1, y, tile.floorHeight], CEILING_HEIGHT, CEILING_HEIGHT);
-  if (tile.type === TileType.DiagonalNW) appendWall(walls, [x + 1, y + 1, tile.floorHeight], [x, y, tile.floorHeight], CEILING_HEIGHT, CEILING_HEIGHT);
-  if (tile.type === TileType.DiagonalNE) appendWall(walls, [x + 1, y, tile.floorHeight], [x, y + 1, tile.floorHeight], CEILING_HEIGHT, CEILING_HEIGHT);
+  if (tile.type === TileType.DiagonalSE) {
+    appendWall(
+      walls,
+      [x, y, tile.floorHeight],
+      [x + 1, y + 1, tile.floorHeight],
+      CEILING_HEIGHT,
+      CEILING_HEIGHT,
+      x,
+      y,
+    );
+  }
+  if (tile.type === TileType.DiagonalSW) {
+    appendWall(
+      walls,
+      [x, y + 1, tile.floorHeight],
+      [x + 1, y, tile.floorHeight],
+      CEILING_HEIGHT,
+      CEILING_HEIGHT,
+      x,
+      y,
+    );
+  }
+  if (tile.type === TileType.DiagonalNW) {
+    appendWall(
+      walls,
+      [x + 1, y + 1, tile.floorHeight],
+      [x, y, tile.floorHeight],
+      CEILING_HEIGHT,
+      CEILING_HEIGHT,
+      x,
+      y,
+    );
+  }
+  if (tile.type === TileType.DiagonalNE) {
+    appendWall(
+      walls,
+      [x + 1, y, tile.floorHeight],
+      [x, y + 1, tile.floorHeight],
+      CEILING_HEIGHT,
+      CEILING_HEIGHT,
+      x,
+      y,
+    );
+  }
 
   for (const side of ["left", "right", "front", "back"] as const) {
     if (sideIsAbsentOnDiagonal(tile.type, side)) continue;
@@ -214,7 +316,7 @@ function appendTileWalls(buckets: Map<string, Bucket>, level: Level, tile: Tile,
     }
 
     if (bottomA[2] === topA && bottomB[2] === topB) continue;
-    appendWall(walls, bottomA, bottomB, topA, topB);
+    appendWall(walls, bottomA, bottomB, topA, topB, x, y);
   }
 }
 
@@ -250,6 +352,7 @@ export function buildLevelMeshes(
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute("position", new THREE.Float32BufferAttribute(bucket.positions, 3));
     geometry.setAttribute("uv", new THREE.Float32BufferAttribute(bucket.uvs, 2));
+    geometry.setAttribute("sourceTile", new THREE.Float32BufferAttribute(bucket.sourceTiles, 2));
     geometry.computeBoundingSphere();
     const material = new THREE.MeshBasicMaterial({
       map: texture,

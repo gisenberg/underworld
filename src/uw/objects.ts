@@ -1069,9 +1069,9 @@ function objectName(object: LevelObject): string {
 
 function objectPosition(object: LevelObject): THREE.Vector3 {
   return new THREE.Vector3(
-    object.tileX + (object.x + 1) / 8,
+    object.tileX + (object.x + 0.5) / 8,
     object.z * HEIGHT_SCALE,
-    -(object.tileY + (object.y + 1) / 8),
+    -(object.tileY + (object.y + 0.5) / 8),
   );
 }
 
@@ -1375,7 +1375,19 @@ function isDecal(object: LevelObject): boolean {
 }
 
 function isTmapObject(object: LevelObject): boolean {
-  return object.itemId === 0x16e || object.itemId === 0x16f;
+  return object.itemId === 0x16d || object.itemId === 0x16e || object.itemId === 0x16f;
+}
+
+export function sourceObjectUsesTileShade(itemId: number): boolean {
+  return itemId === 0x16d ||
+    itemId === 0x16e ||
+    itemId === 0x16f ||
+    itemId === PILLAR_ID ||
+    itemId === BRIDGE_ID ||
+    itemId === 0x161 ||
+    itemId === 0x162 ||
+    itemId === 0x166 ||
+    itemId >= 0x170 && itemId <= 0x17f;
 }
 
 function addOrdinarySprite(
@@ -1618,40 +1630,65 @@ function addBridge(group: THREE.Group, level: Level, object: LevelObject, assets
   group.add(mesh);
 }
 
+export function sourcePaletteColour(palette: Uint8Array, colourIndex: number): THREE.Color {
+  const offset = (colourIndex & 0xff) * 4;
+  return new THREE.Color().setRGB(
+    palette[offset]! / 255,
+    palette[offset + 1]! / 255,
+    palette[offset + 2]! / 255,
+    THREE.SRGBColorSpace,
+  );
+}
+
+export function sourceBuiltInModelTextureIndex(modelIndex: number, objectFlags: number): number | undefined {
+  if (modelIndex === 0x13) return 28 + (objectFlags % 2);
+  return undefined;
+}
+
 function addBuiltInModel(
   group: THREE.Group,
   object: LevelObject,
   model: BuiltInModel | undefined,
-  palette: Uint8Array,
+  assets: Pick<WorldObjectAssets, "modelTextures" | "palette">,
 ): boolean {
-  if (!model || model.triangles.length === 0 || palette.length !== 256 * 4) return false;
-  const buckets = new Map<number, number[]>();
+  if (!model || model.triangles.length === 0 || assets.palette.length !== 256 * 4) return false;
+  const buckets = new Map<string, {
+    colorIndex: number;
+    mapped: boolean;
+    positions: number[];
+    uvs: number[];
+  }>();
   for (const triangle of model.triangles) {
-    let positions = buckets.get(triangle.colorIndex);
-    if (!positions) {
-      positions = [];
-      buckets.set(triangle.colorIndex, positions);
+    const mapped = triangle.faceKind !== "palette";
+    const key = mapped ? `mapped:${triangle.textureNumber ?? -1}` : `palette:${triangle.colorIndex}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { colorIndex: triangle.colorIndex, mapped, positions: [], uvs: [] };
+      buckets.set(key, bucket);
     }
-    for (const vertex of triangle.vertices) positions.push(vertex.x, vertex.z, -vertex.y);
+    for (const vertex of triangle.vertices) {
+      bucket.positions.push(vertex.x, vertex.z, -vertex.y);
+      bucket.uvs.push(vertex.u, vertex.v);
+    }
   }
 
   const modelGroup = new THREE.Group();
-  for (const [colorIndex, positions] of buckets) {
+  const mappedTextureIndex = sourceBuiltInModelTextureIndex(model.index, object.flags);
+  for (const bucket of buckets.values()) {
     const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
-    geometry.computeVertexNormals();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(bucket.positions, 3));
+    if (bucket.mapped) geometry.setAttribute("uv", new THREE.Float32BufferAttribute(bucket.uvs, 2));
     geometry.computeBoundingSphere();
-    const paletteOffset = colorIndex * 4;
-    const material = new THREE.MeshLambertMaterial({
-      color: new THREE.Color(
-        palette[paletteOffset]! / 255,
-        palette[paletteOffset + 1]! / 255,
-        palette[paletteOffset + 2]! / 255,
-      ),
-      fog: true,
-      side: THREE.DoubleSide,
-      flatShading: true,
-    });
+    const texture = bucket.mapped && mappedTextureIndex !== undefined
+      ? assets.modelTextures[mappedTextureIndex]
+      : undefined;
+    const material = texture
+      ? basicMaterial(texture, true)
+      : new THREE.MeshBasicMaterial({
+        color: sourcePaletteColour(assets.palette, bucket.colorIndex),
+        fog: true,
+        side: THREE.DoubleSide,
+      });
     modelGroup.add(new THREE.Mesh(geometry, material));
   }
   modelGroup.position.copy(objectPosition(object));
@@ -1842,11 +1879,14 @@ export class WorldObjects {
         const modelIndex = UW1_MODEL_BY_ITEM.get(object.itemId);
         const renderedModel = modelIndex === undefined
           ? false
-          : addBuiltInModel(this.group, object, assets.builtInModels[modelIndex], assets.palette);
+          : addBuiltInModel(this.group, object, assets.builtInModels[modelIndex], assets);
         if (!renderedModel) addOrdinarySprite(this.group, object, assets.objectTextures);
       }
       const roots = this.group.children.slice(firstChild);
-      for (const root of roots) root.userData.object = object;
+      for (const root of roots) {
+        root.userData.object = object;
+        root.userData.sourceTileShade = sourceObjectUsesTileShade(object.itemId);
+      }
       if (roots.length > 0) this.rootsByObject.set(object, roots);
     }
   }
@@ -1959,6 +1999,7 @@ export class WorldObjects {
     sprite.center.set(0.5, 0);
     sprite.scale.set(frame.width * ANIMO_PIXEL_SCALE, frame.height * ANIMO_PIXEL_SCALE, 1);
     sprite.position.set(worldX, height, -mapY);
+    sprite.userData.sourceShadePosition = { worldX, mapY, height };
     sprite.name = `ANIMO.GR ${startFrame}-${startFrame + frameCount - 1}`;
     this.group.add(sprite);
     this.animos.push({ sprite, startFrame, frameCount, framePosition: 0, elapsed: 0 });
@@ -4419,7 +4460,7 @@ export class WorldObjects {
       const modelIndex = UW1_MODEL_BY_ITEM.get(object.itemId);
       const renderedModel = modelIndex === undefined
         ? false
-        : addBuiltInModel(this.group, object, this.assets.builtInModels[modelIndex], this.assets.palette);
+        : addBuiltInModel(this.group, object, this.assets.builtInModels[modelIndex], this.assets);
       if (!renderedModel) addOrdinarySprite(this.group, object, this.assets.objectTextures);
     }
     const roots = this.group.children.slice(firstChild);
@@ -4543,7 +4584,7 @@ export class WorldObjects {
     const modelIndex = UW1_MODEL_BY_ITEM.get(itemId);
     const renderedModel = modelIndex === undefined
       ? false
-      : addBuiltInModel(this.group, object, this.assets.builtInModels[modelIndex], this.assets.palette);
+      : addBuiltInModel(this.group, object, this.assets.builtInModels[modelIndex], this.assets);
     if (!renderedModel) addOrdinarySprite(this.group, object, this.assets.objectTextures);
     const roots = this.group.children.slice(firstChild);
     if (roots.length === 0) {

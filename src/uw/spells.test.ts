@@ -27,23 +27,24 @@ describe("UW1 runic magic", () => {
     const fireball = preparedSpell([15, 5]);
     expect(spellCastResult(fireball, 8, 30, 30, 30)).toBe("level");
     expect(spellCastResult(fireball, 9, 14, 30, 30)).toBe("mana");
-    expect(spellCastResult(fireball, 9, 15, 0, 3)).toBe("backfire");
-    expect(spellCastResult(fireball, 9, 15, 15, 2)).toBe("backfire");
-    expect(spellCastResult(fireball, 9, 15, 15, 3)).toBe("failure");
-    expect(spellCastResult(fireball, 9, 15, 15, 15)).toBe("failure");
-    expect(spellCastResult(fireball, 9, 15, 15, 16)).toBe("success");
+    expect(spellCastResult(fireball, 9, 15, 0, 7)).toBe("backfire");
+    expect(spellCastResult(fireball, 9, 15, 0, 8)).toBe("failure");
+    expect(spellCastResult(fireball, 9, 15, 0, 20)).toBe("failure");
+    expect(spellCastResult(fireball, 9, 15, 0, 21)).toBe("success");
+    expect(spellCastResult(fireball, 9, 15, 15, 5)).toBe("failure");
+    expect(spellCastResult(fireball, 9, 15, 15, 6)).toBe("success");
     expect(spellCastResult(fireball, 9, 15, 15, 30)).toBe("success");
   });
 
   it("uses the recovered source stability dice for runic effect durations", () => {
     const light = preparedSpell([8, 11])!;
     const resistBlows = preparedSpell([1, 8, 18])!;
-    expect(sourceRunicSpellDuration(light, () => 0)).toBe(63);
-    expect(sourceRunicSpellDuration(light, () => 0.999)).toBe(1512);
+    expect(sourceRunicSpellDuration(light, () => 0)).toBe(567);
+    expect(sourceRunicSpellDuration(light, () => 0.999)).toBe(1764);
     expect(sourceRunicSpellDuration(resistBlows, () => 0)).toBe(42);
     expect(sourceRunicSpellDuration(resistBlows, () => 0.999)).toBe(126);
-    expect(sourceSpellDurationFromMinor(0x46, () => 0)).toBe(42);
-    expect(sourceSpellDurationFromMinor(0x46, () => 0.999)).toBe(336);
+    expect(sourceSpellDurationFromMinor(0x46, () => 0)).toBe(168);
+    expect(sourceSpellDurationFromMinor(0x46, () => 0.999)).toBe(462);
     for (const definition of UW1_SPELLS.filter((candidate) => candidate.target === "duration")) {
       expect(sourceRunicSpellDuration(definition, () => 0), definition.name).toBeGreaterThan(0);
     }

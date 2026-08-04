@@ -724,6 +724,28 @@ export function sourceMaintainedSpellCount(effects: Iterable<string>): number {
   return [...effects].filter((effect) => effect !== "hallucination").length;
 }
 
+export type SourceActiveSpellSlot = [effect: string, remaining: number];
+
+export function sourceAddActiveSpellSlot(
+  slots: SourceActiveSpellSlot[],
+  effect: string,
+  duration: number,
+): boolean {
+  if (duration <= 0 || slots.length >= 3) return false;
+  slots.push([effect, duration]);
+  return true;
+}
+
+export function sourceActiveSpellDuration(
+  slots: readonly SourceActiveSpellSlot[],
+  effect: string,
+): number {
+  return slots.reduce(
+    (maximum, [candidate, duration]) => candidate === effect ? Math.max(maximum, duration) : maximum,
+    0,
+  );
+}
+
 export function sourceSpellStabilityStringIndex(remaining: number): 0x89 | 0x8a | 0x8b {
   const stability = Math.ceil(Math.max(0, remaining) / SOURCE_PLAYER_STATUS_TICK_SECONDS);
   return stability <= 2 ? 0x89 : stability <= 0x0a ? 0x8a : 0x8b;
@@ -1146,6 +1168,7 @@ export class InteractionController {
   private statsOffset = 0;
   private readonly knownRunes: boolean[] = new Array(24).fill(false);
   private readonly activeRunes: number[] = [];
+  private readonly activeSpellSlots: SourceActiveSpellSlot[] = [];
   private readonly activeSpellEffects = new Map<string, number>();
   private pendingSpell: SpellDefinition | undefined;
   private pendingSpellManaCost = 0;
@@ -1435,7 +1458,12 @@ export class InteractionController {
       inventory: this.inventory.snapshot(),
       knownRunes: [...this.knownRunes],
       activeRunes: [...this.activeRunes],
-      activeSpellEffects: [...this.activeSpellEffects],
+      activeSpellEffects: [
+        ...this.activeSpellSlots.map(([effect, remaining]) => [effect, remaining] as [string, number]),
+        ...this.activeSpellEffects.has("hallucination")
+          ? [["hallucination", this.activeSpellEffects.get("hallucination")!] as [string, number]]
+          : [],
+      ],
       panelMode: this.panelMode,
       musicEnabled: this.musicEnabled,
       soundEnabled: this.soundEnabled,
@@ -1461,10 +1489,18 @@ export class InteractionController {
       this.knownRunes[index] = snapshot.knownRunes[index] ?? false;
     }
     this.activeRunes.splice(0, this.activeRunes.length, ...(snapshot.activeRunes ?? []));
+    this.activeSpellSlots.splice(0);
     this.activeSpellEffects.clear();
     for (const [effect, remaining] of snapshot.activeSpellEffects) {
-      this.activeSpellEffects.set(effect, remaining);
-      this.callbacks.applyPlayerSpellEffect?.(effect, remaining);
+      if (effect === "hallucination") {
+        this.activeSpellEffects.set(effect, remaining);
+        this.callbacks.applyPlayerSpellEffect?.(effect, remaining);
+      } else if (this.activeSpellSlots.length < 3) {
+        this.activeSpellSlots.push([effect, remaining]);
+      }
+    }
+    for (const effect of new Set(this.activeSpellSlots.map(([effect]) => effect))) {
+      this.refreshActiveSpellEffect(effect);
     }
     this.panelMode = snapshot.panelMode;
     this.musicEnabled = snapshot.musicEnabled;
@@ -1893,6 +1929,7 @@ export class InteractionController {
     for (const effect of this.activeSpellEffects.keys()) {
       this.callbacks.applyPlayerSpellEffect?.(effect, 0);
     }
+    this.activeSpellSlots.splice(0);
     this.activeSpellEffects.clear();
     this.updateLightLevel();
     this.render();
@@ -1920,18 +1957,46 @@ export class InteractionController {
 
   private advanceActiveSpellStabilityTick(): boolean {
     let changed = false;
-    for (const [effect, remaining] of this.activeSpellEffects) {
+    const changedEffects = new Set<string>();
+    for (let index = this.activeSpellSlots.length - 1; index >= 0; index -= 1) {
+      const [effect, remaining] = this.activeSpellSlots[index]!;
       const next = remaining - SOURCE_PLAYER_STATUS_TICK_SECONDS;
       if (next > 0) {
-        this.activeSpellEffects.set(effect, next);
-        this.callbacks.applyPlayerSpellEffect?.(effect, next);
+        this.activeSpellSlots[index] = [effect, next];
       } else {
-        this.activeSpellEffects.delete(effect);
-        this.callbacks.applyPlayerSpellEffect?.(effect, 0);
+        this.activeSpellSlots.splice(index, 1);
+        changed = true;
+      }
+      changedEffects.add(effect);
+    }
+    for (const effect of changedEffects) this.refreshActiveSpellEffect(effect);
+    const hallucination = this.activeSpellEffects.get("hallucination");
+    if (hallucination !== undefined) {
+      const next = hallucination - SOURCE_PLAYER_STATUS_TICK_SECONDS;
+      if (next > 0) {
+        this.activeSpellEffects.set("hallucination", next);
+        this.callbacks.applyPlayerSpellEffect?.("hallucination", next);
+      } else {
+        this.activeSpellEffects.delete("hallucination");
+        this.callbacks.applyPlayerSpellEffect?.("hallucination", 0);
         changed = true;
       }
     }
     return changed;
+  }
+
+  private refreshActiveSpellEffect(effect: string): void {
+    const remaining = sourceActiveSpellDuration(this.activeSpellSlots, effect);
+    if (remaining > 0) this.activeSpellEffects.set(effect, remaining);
+    else this.activeSpellEffects.delete(effect);
+    this.callbacks.applyPlayerSpellEffect?.(effect, remaining);
+  }
+
+  private addActiveSpellSlot(effect: string, duration: number): boolean {
+    if (!sourceAddActiveSpellSlot(this.activeSpellSlots, effect, duration)) return false;
+    this.refreshActiveSpellEffect(effect);
+    if (["light", "night-vision", "daylight"].includes(effect)) this.updateLightLevel();
+    return true;
   }
 
   setCompassHeading(heading: number): void {
@@ -2057,25 +2122,23 @@ export class InteractionController {
     }
 
     if (x >= 52 && x < 103 && y >= 136 && y < 154) {
-      const effects = [...this.activeSpellEffects.keys()].filter((effect) => SPELL_EFFECT_ICON.has(effect));
-      const effect = effects[Math.floor((x - 52) / 17)];
-      if (!effect) return true;
-      const remaining = this.activeSpellEffects.get(effect) ?? 0;
-      const name = UW1_SPELLS.find((definition) => definition.effect === effect)?.name ?? effect;
+      const effects = this.activeSpellSlots
+        .map(([effect, remaining], slotIndex) => ({ effect, remaining, slotIndex }))
+        .filter(({ effect }) => SPELL_EFFECT_ICON.has(effect));
+      const selected = effects[Math.floor((x - 52) / 17)];
+      if (!selected) return true;
+      const { effect, remaining, slotIndex } = selected;
+      const name = UW1_SPELLS.find((definition) => definition.effect === effect)?.name ??
+        (effect === "luck" ? "Luck" : effect);
       if (mouseButton === 2) {
         this.show(`${name}${this.assets.strings.get(1, sourceSpellStabilityStringIndex(remaining))}`);
       } else {
-        this.activeSpellEffects.delete(effect);
-        this.callbacks.applyPlayerSpellEffect?.(effect, 0);
         const replacement = sourceManualSpellCancellation(effect, remaining);
         if (replacement) {
-          const replacementRemaining = Math.max(
-            replacement.remaining,
-            this.activeSpellEffects.get(replacement.effect) ?? 0,
-          );
-          this.activeSpellEffects.set(replacement.effect, replacementRemaining);
-          this.callbacks.applyPlayerSpellEffect?.(replacement.effect, replacementRemaining);
-        }
+          this.activeSpellSlots[slotIndex] = [replacement.effect, replacement.remaining];
+          this.refreshActiveSpellEffect(replacement.effect);
+        } else this.activeSpellSlots.splice(slotIndex, 1);
+        this.refreshActiveSpellEffect(effect);
         if (["light", "night-vision", "daylight"].includes(effect)) this.updateLightLevel();
         this.render();
       }
@@ -2259,8 +2322,7 @@ export class InteractionController {
     }
     if (
       definition.target === "duration" &&
-      !this.activeSpellEffects.has(definition.effect) &&
-      sourceMaintainedSpellCount(this.activeSpellEffects.keys()) >= 3
+      this.activeSpellSlots.length >= 3
     ) {
       this.show("You cannot maintain another spell.");
       this.callbacks.playSound?.(22);
@@ -2369,9 +2431,7 @@ export class InteractionController {
   private executeSpell(definition: SpellDefinition, target: LevelObject | undefined): void {
     if (definition.target === "duration") {
       const duration = sourceRunicSpellDuration(definition, this.nextRandom);
-      this.activeSpellEffects.set(definition.effect, duration);
-      this.callbacks.applyPlayerSpellEffect?.(definition.effect, duration);
-      if (["light", "night-vision", "daylight"].includes(definition.effect)) this.updateLightLevel();
+      this.addActiveSpellSlot(definition.effect, duration);
       return;
     }
 
@@ -2863,9 +2923,7 @@ export class InteractionController {
   }
 
   private applySourceDuration(effect: string, duration: number): void {
-    this.activeSpellEffects.set(effect, duration);
-    this.callbacks.applyPlayerSpellEffect?.(effect, duration);
-    if (["light", "night-vision", "daylight"].includes(effect)) this.updateLightLevel();
+    this.addActiveSpellSlot(effect, duration);
   }
 
   private launchSourceMagicProjectile(itemId: number, direction?: THREE.Vector3): boolean {
@@ -5297,7 +5355,7 @@ export class InteractionController {
 
   private drawActiveSpells(): void {
     let slot = 0;
-    for (const effect of this.activeSpellEffects.keys()) {
+    for (const [effect] of this.activeSpellSlots) {
       const icon = SPELL_EFFECT_ICON.get(effect);
       if (icon === undefined) continue;
       this.drawFrame(this.assets.spellFrames[icon], 52 + slot * 17, 136);
@@ -5772,7 +5830,10 @@ export class InteractionController {
     this.canvas.dataset.statsOffset = String(this.statsOffset);
     this.canvas.dataset.knownRunes = this.knownRunes.map((known) => known ? "1" : "0").join("");
     this.canvas.dataset.activeRunes = this.activeRunes.join(",");
-    this.canvas.dataset.activeSpellEffects = [...this.activeSpellEffects.keys()].join(",");
+    this.canvas.dataset.activeSpellEffects = [
+      ...this.activeSpellSlots.map(([effect]) => effect),
+      ...this.activeSpellEffects.has("hallucination") ? ["hallucination"] : [],
+    ].join(",");
     this.canvas.dataset.pendingSpell = this.pendingSpell?.effect ?? "";
     this.canvas.dataset.mapVisible = String(this.mapVisible);
     this.canvas.dataset.commandMenu = this.commandMenu;

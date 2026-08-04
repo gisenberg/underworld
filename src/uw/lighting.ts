@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import type { LevelObject } from "./formats";
 import { sourceRandomModulo } from "./rng";
 
 export interface ShadeProfile {
@@ -64,6 +65,36 @@ export function sourceTileDistanceBand(
   const deltaX = Math.floor(sampleWorldX) - Math.floor(cameraWorldX);
   const deltaZ = Math.floor(sampleWorldZ) - Math.floor(cameraWorldZ);
   return Math.min(15, vanillaSquareRoot(deltaX * deltaX + deltaZ * deltaZ));
+}
+
+export function sourceObjectShadeLevel(
+  profile: Pick<ShadeProfile, "shading" | "startingLevel" | "startDistance">,
+  cameraWorldX: number,
+  cameraMapY: number,
+  cameraHeight: number,
+  objectWorldX: number,
+  objectMapY: number,
+  objectHeight: number,
+): number {
+  const rawDelta = (object: number, camera: number): number => (
+    Math.floor((Math.round(object * 256) - Math.round(camera * 256)) / 32)
+  );
+  const deltaX = rawDelta(objectWorldX, cameraWorldX);
+  const deltaY = rawDelta(objectMapY, cameraMapY);
+  const deltaZ = rawDelta(objectHeight, cameraHeight);
+  const distance = vanillaSquareRoot(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
+  const falloff = Math.max(0, Math.floor(distance * profile.shading / 64) + profile.startDistance);
+  return Math.min(14, falloff + profile.startingLevel);
+}
+
+export function sourceStaticObjectCoordinates(
+  object: Pick<LevelObject, "tileX" | "tileY" | "x" | "y" | "z">,
+): { worldX: number; mapY: number; height: number } {
+  return {
+    worldX: object.tileX + (object.x + 0.5) / 8,
+    mapY: object.tileY + (object.y + 0.5) / 8,
+    height: object.z / 32,
+  };
 }
 
 export function shadeLevels(profile: Omit<ShadeProfile, "levels">): Uint8Array {
@@ -171,11 +202,20 @@ function createColourIndexLookup(palette: Uint8Array): THREE.DataTexture {
 export class PaletteLightingRenderer {
   private readonly target: THREE.WebGLRenderTarget;
   private readonly underTarget: THREE.WebGLRenderTarget;
+  private readonly sourceTileTarget: THREE.WebGLRenderTarget;
+  private readonly sourceTileMaterial: THREE.ShaderMaterial;
+  private readonly profiles: readonly ShadeProfile[];
   private readonly postScene = new THREE.Scene();
   private readonly postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly material: THREE.ShaderMaterial;
   private readonly transferColours: ReadonlyArray<readonly [number, number, number]>;
   private readonly transferMaskedTextures = new WeakMap<THREE.Texture, THREE.Texture | null>();
+  private readonly sourceTileObjectMaterials = new WeakMap<THREE.Object3D, {
+    colour: THREE.Vector3;
+    source: THREE.Material[];
+    ownership: THREE.Material[];
+  }>();
+  private readonly sourceObjectPosition = new THREE.Vector3();
   private lightProfile = 0;
   private hallucinating = false;
   private nextHallucinationPalette = 0;
@@ -193,6 +233,7 @@ export class PaletteLightingRenderer {
       throw new Error("Palette lighting requires at least one complete 256-colour palette");
     }
     const palette = palettes[0]!;
+    this.profiles = lighting.profiles;
     // seg003_1D83 subtracts 0xFB and selects that 256-byte XFER.DAT row.
     // The sixth file row is loaded by the executable but cannot be selected by
     // an 8-bit source pixel, so only the five reserved indices are masked here.
@@ -222,6 +263,34 @@ export class PaletteLightingRenderer {
       stencilBuffer: false,
     });
     this.underTarget.texture.colorSpace = THREE.SRGBColorSpace;
+    const sourceTileDepth = new THREE.DepthTexture(width, height, THREE.UnsignedIntType);
+    sourceTileDepth.format = THREE.DepthFormat;
+    this.sourceTileTarget = new THREE.WebGLRenderTarget(width, height, {
+      minFilter: THREE.NearestFilter,
+      magFilter: THREE.NearestFilter,
+      format: THREE.RGBAFormat,
+      type: THREE.UnsignedByteType,
+      depthTexture: sourceTileDepth,
+      depthBuffer: true,
+      stencilBuffer: false,
+    });
+    this.sourceTileMaterial = new THREE.ShaderMaterial({
+      vertexShader: `
+        attribute vec2 sourceTile;
+        varying vec2 tileCoordinate;
+        void main() {
+          tileCoordinate = sourceTile;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec2 tileCoordinate;
+        void main() {
+          gl_FragColor = vec4((tileCoordinate + 0.5) / 64.0, 1.0, 1.0);
+        }
+      `,
+      side: THREE.DoubleSide,
+    });
 
     const palettePixels = new Uint8Array(palettes.length * 256 * 4);
     for (let index = 0; index < palettes.length; index += 1) {
@@ -239,6 +308,8 @@ export class PaletteLightingRenderer {
         sourceTexture: { value: this.target.texture },
         underTexture: { value: this.underTarget.texture },
         sourceDepth: { value: depthTexture },
+        sourceTiles: { value: this.sourceTileTarget.texture },
+        sourceTileDepth: { value: sourceTileDepth },
         colourIndices: { value: createColourIndexLookup(palette) },
         palette: { value: paletteTexture },
         paletteIndex: { value: 0 },
@@ -265,6 +336,8 @@ export class PaletteLightingRenderer {
         uniform sampler2D sourceTexture;
         uniform sampler2D underTexture;
         uniform sampler2D sourceDepth;
+        uniform sampler2D sourceTiles;
+        uniform sampler2D sourceTileDepth;
         uniform sampler2D colourIndices;
         uniform sampler2D palette;
         uniform float paletteIndex;
@@ -317,23 +390,40 @@ export class PaletteLightingRenderer {
 
           float depth = texture2D(sourceDepth, screenUv).r;
           float distanceBand = 15.0;
+          float directShadeLevel = -1.0;
           if (depth < 1.0) {
             vec4 viewPosition = projectionInverse * vec4(screenUv * 2.0 - 1.0, depth * 2.0 - 1.0, 1.0);
             viewPosition /= viewPosition.w;
             vec4 worldPosition = viewInverse * viewPosition;
-            vec2 cameraPosition = viewInverse[3].xz;
-            vec2 surfacePosition = worldPosition.xz;
-            vec3 surfaceNormal = normalize(cross(dFdx(worldPosition.xyz), dFdy(worldPosition.xyz)));
-            float wallSurface = step(0.5, length(surfaceNormal.xz));
-            float towardCamera = sign(dot(surfaceNormal, viewInverse[3].xyz - worldPosition.xyz));
-            surfacePosition += surfaceNormal.xz * towardCamera * 0.02 * wallSurface;
-            vec2 tileDelta = floor(surfacePosition) - floor(cameraPosition);
-            distanceBand = min(15.0, sourceSquareRoot(dot(tileDelta, tileDelta)));
+            vec2 cameraPosition = vec2(viewInverse[3].x, -viewInverse[3].z);
+            vec2 surfacePosition = vec2(worldPosition.x, -worldPosition.z);
+            vec4 encodedSourceTile = texture2D(sourceTiles, screenUv);
+            float ownedDepth = texture2D(sourceTileDepth, screenUv).r;
+            float ownedSurface = step(abs(ownedDepth - depth), 0.000001);
+            float directObjectShade = step(0.25, encodedSourceTile.b) *
+              (1.0 - step(0.75, encodedSourceTile.b)) * ownedSurface;
+            if (directObjectShade > 0.5) {
+              directShadeLevel = floor(encodedSourceTile.r * 16.0);
+            } else {
+              vec2 sampleTile;
+              if (encodedSourceTile.b > 0.75 && ownedSurface > 0.5) {
+                sampleTile = floor(encodedSourceTile.rg * 64.0);
+              } else {
+                vec2 towardCamera = cameraPosition - surfacePosition;
+                float cameraDistance = length(towardCamera);
+                if (cameraDistance > 0.0) surfacePosition += towardCamera / cameraDistance * 0.002;
+                sampleTile = floor(surfacePosition);
+              }
+              vec2 tileDelta = sampleTile - floor(cameraPosition);
+              distanceBand = min(15.0, sourceSquareRoot(dot(tileDelta, tileDelta)));
+            }
           }
-          float shadeLevel = floor(texture2D(
-            shadeProfiles,
-            vec2((distanceBand + 0.5) / 16.0, (lightProfile + 0.5) / 8.0)
-          ).r * 255.0 + 0.5);
+          float shadeLevel = directShadeLevel >= 0.0
+            ? directShadeLevel
+            : floor(texture2D(
+              shadeProfiles,
+              vec2((distanceBand + 0.5) / 16.0, (lightProfile + 0.5) / 8.0)
+            ).r * 255.0 + 0.5);
           vec2 mappingUv = vec2((sourceIndex + 0.5) / 256.0, (shadeLevel + 0.5) / 16.0);
           float mappedIndex = floor((monochrome
             ? texture2D(monochromeMappings, mappingUv)
@@ -433,6 +523,193 @@ export class PaletteLightingRenderer {
     return swaps;
   }
 
+  private sourceObjectForNode(node: THREE.Object3D): {
+    object: LevelObject;
+    root: THREE.Object3D;
+  } | undefined {
+    for (let current: THREE.Object3D | null = node; current; current = current.parent) {
+      const object = current.userData.object as Partial<LevelObject> | undefined;
+      if (
+        typeof object?.listIndex === "number" &&
+        typeof object?.tileX === "number" &&
+        typeof object.tileY === "number" &&
+        typeof object.x === "number" &&
+        typeof object.y === "number" &&
+        typeof object.z === "number"
+      ) {
+        return { object: object as LevelObject, root: current };
+      }
+    }
+    return undefined;
+  }
+
+  private sourceShadePositionForNode(node: THREE.Object3D): {
+    worldX: number;
+    mapY: number;
+    height: number;
+  } | undefined {
+    for (let current: THREE.Object3D | null = node; current; current = current.parent) {
+      const position = current.userData.sourceShadePosition as {
+        worldX?: unknown;
+        mapY?: unknown;
+        height?: unknown;
+      } | undefined;
+      if (
+        typeof position?.worldX === "number" &&
+        typeof position.mapY === "number" &&
+        typeof position.height === "number"
+      ) {
+        return position as { worldX: number; mapY: number; height: number };
+      }
+    }
+    return undefined;
+  }
+
+  private createObjectOwnershipMaterial(source: THREE.Material, colour: THREE.Vector3): THREE.Material {
+    const ownership = source.clone();
+    ownership.name = `${source.name || source.type} source-tile ownership`;
+    ownership.blending = THREE.NoBlending;
+    ownership.transparent = false;
+    ownership.depthWrite = true;
+    ownership.toneMapped = false;
+    const fogMaterial = ownership as THREE.Material & { fog?: boolean };
+    if ("fog" in fogMaterial) fogMaterial.fog = false;
+    ownership.onBeforeCompile = (shader) => {
+      shader.uniforms.sourceTileColour = { value: colour };
+      shader.fragmentShader = `uniform vec3 sourceTileColour;\n${shader.fragmentShader}`;
+      shader.fragmentShader = shader.fragmentShader.replace(
+        "#include <opaque_fragment>",
+        "gl_FragColor = vec4(sourceTileColour, 1.0);",
+      );
+    };
+    ownership.customProgramCacheKey = () => "source-tile-ownership-v1";
+    ownership.needsUpdate = true;
+    return ownership;
+  }
+
+  private objectOwnershipMaterials(
+    node: THREE.Object3D & { material: THREE.Material | THREE.Material[] },
+    encodedX: number,
+    encodedY: number,
+    encodedMode: number,
+  ): THREE.Material | THREE.Material[] {
+    const source = Array.isArray(node.material) ? node.material : [node.material];
+    let cached = this.sourceTileObjectMaterials.get(node);
+    if (!cached || cached.source.length !== source.length || cached.source.some((material, index) => material !== source[index])) {
+      const colour = new THREE.Vector3();
+      cached = {
+        colour,
+        source: [...source],
+        ownership: source.map((material) => this.createObjectOwnershipMaterial(material, colour)),
+      };
+      this.sourceTileObjectMaterials.set(node, cached);
+    }
+    cached.colour.set(encodedX, encodedY, encodedMode);
+    for (let index = 0; index < source.length; index += 1) {
+      const sourceMaterial = source[index] as THREE.Material & {
+        alphaMap?: THREE.Texture | null;
+        map?: THREE.Texture | null;
+      };
+      const ownershipMaterial = cached.ownership[index] as THREE.Material & {
+        alphaMap?: THREE.Texture | null;
+        map?: THREE.Texture | null;
+      };
+      if ("map" in sourceMaterial) ownershipMaterial.map = sourceMaterial.map;
+      if ("alphaMap" in sourceMaterial) ownershipMaterial.alphaMap = sourceMaterial.alphaMap;
+      ownershipMaterial.alphaTest = sourceMaterial.alphaTest;
+      ownershipMaterial.side = sourceMaterial.side;
+    }
+    return Array.isArray(node.material) ? cached.ownership : cached.ownership[0]!;
+  }
+
+  private renderSourceTileOwnership(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
+    const hidden: Array<{ node: THREE.Object3D; visible: boolean }> = [];
+    const swapped: Array<{
+      node: THREE.Mesh | THREE.Sprite | THREE.Points | THREE.Line;
+      material: THREE.Material | THREE.Material[];
+    }> = [];
+    const objectShades = new Map<THREE.Object3D, number>();
+    scene.traverse((node) => {
+      if (!(
+        node instanceof THREE.Mesh ||
+        node instanceof THREE.Sprite ||
+        node instanceof THREE.Points ||
+        node instanceof THREE.Line
+      )) return;
+      const sourceTile = node instanceof THREE.Mesh
+        ? node.geometry.getAttribute("sourceTile")
+        : undefined;
+      if (sourceTile) {
+        swapped.push({ node, material: node.material });
+        node.material = this.sourceTileMaterial;
+        return;
+      }
+      const sourceObject = this.sourceObjectForNode(node);
+      if (sourceObject) {
+        const { object, root } = sourceObject;
+        if (root.userData.sourceTileShade === true) {
+          swapped.push({ node, material: node.material });
+          node.material = this.objectOwnershipMaterials(
+            node,
+            (object.tileX + 0.5) / 64,
+            (object.tileY + 0.5) / 64,
+            1,
+          );
+          return;
+        }
+        let shadeLevel = objectShades.get(root);
+        if (shadeLevel === undefined) {
+          // RenderObjectList derives X/Y from the packed position for every
+          // record. Only a non-NPC mobile record substitutes its full runtime Z.
+          const position = sourceStaticObjectCoordinates(object);
+          let objectHeight = position.height;
+          const majorClass = object.itemId >> 6 & 0x07;
+          if (object.listIndex < 0x100 && majorClass !== 1) {
+            root.getWorldPosition(this.sourceObjectPosition);
+            objectHeight = this.sourceObjectPosition.y;
+          }
+          shadeLevel = sourceObjectShadeLevel(
+            this.profiles[this.lightProfile]!,
+            camera.position.x,
+            -camera.position.z,
+            camera.position.y,
+            position.worldX,
+            position.mapY,
+            objectHeight,
+          );
+          objectShades.set(root, shadeLevel);
+        }
+        swapped.push({ node, material: node.material });
+        node.material = this.objectOwnershipMaterials(node, (shadeLevel + 0.5) / 16, 0, 0.5);
+        return;
+      }
+      const sourceShadePosition = this.sourceShadePositionForNode(node);
+      if (sourceShadePosition) {
+        const shadeLevel = sourceObjectShadeLevel(
+          this.profiles[this.lightProfile]!,
+          camera.position.x,
+          -camera.position.z,
+          camera.position.y,
+          sourceShadePosition.worldX,
+          sourceShadePosition.mapY,
+          sourceShadePosition.height,
+        );
+        swapped.push({ node, material: node.material });
+        node.material = this.objectOwnershipMaterials(node, (shadeLevel + 0.5) / 16, 0, 0.5);
+        return;
+      }
+      hidden.push({ node, visible: node.visible });
+      node.visible = false;
+    });
+    try {
+      this.renderer.setRenderTarget(this.sourceTileTarget);
+      this.renderer.render(scene, camera);
+    } finally {
+      for (const entry of swapped) entry.node.material = entry.material;
+      for (const entry of hidden) entry.node.visible = entry.visible;
+    }
+  }
+
   render(scene: THREE.Scene, camera: THREE.PerspectiveCamera): void {
     if (this.flashUntil > 0 && performance.now() >= this.flashUntil) {
       this.flashUntil = 0;
@@ -445,6 +722,7 @@ export class PaletteLightingRenderer {
     }
     this.material.uniforms.projectionInverse!.value.copy(camera.projectionMatrixInverse);
     this.material.uniforms.viewInverse!.value.copy(camera.matrixWorld);
+    this.renderSourceTileOwnership(scene, camera);
     const swaps = this.maskTransferPixels(scene);
     this.renderer.setRenderTarget(this.underTarget);
     this.renderer.render(scene, camera);

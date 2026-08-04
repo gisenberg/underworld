@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { critterPageBase, parseCritterAssociations, parseCritterPages } from "./critters";
 import { HEIGHT_SCALE, TileType, floorHeightAt, parseLevel, type LevelObject } from "./formats";
 import { parseCommonObjectProperties, parseObjectProperties } from "./game-data";
+import { parseBuiltInModels } from "./models";
 import {
   WorldObjects,
   critterAttackKind,
@@ -12,6 +13,9 @@ import {
   sourceCollisionTangentYaw,
   sourceHorizontalCollisionVolumesOverlap,
   sourceObjectHorizontalCollisionBounds,
+  sourceObjectUsesTileShade,
+  sourceBuiltInModelTextureIndex,
+  sourcePaletteColour,
   sourceFluidObjectSurvives,
   sourceProjectileObjectSurvivesLanding,
   sourceProjectileWithinVerticalBounds,
@@ -77,6 +81,55 @@ function repeatedTextures(length: number): THREE.Texture[] {
 }
 
 describe("category-specific world objects", () => {
+  it("round-trips source model palette bytes through the renderer's linear colour space", () => {
+    const palette = new Uint8Array(256 * 4);
+    palette.set([157, 91, 43, 255], 42 * 4);
+    expect(sourcePaletteColour(palette, 42).getHex(THREE.SRGBColorSpace)).toBe(0x9d5b2b);
+  });
+
+  it("selects and renders the gravestone's source mapped face texture", () => {
+    expect(sourceBuiltInModelTextureIndex(0x13, 0)).toBe(28);
+    expect(sourceBuiltInModelTextureIndex(0x13, 1)).toBe(29);
+    expect(sourceBuiltInModelTextureIndex(0x13, 7)).toBe(29);
+    expect(sourceBuiltInModelTextureIndex(0x03, 0)).toBeUndefined();
+
+    const level = parseLevel(archive, 0);
+    const gravestone = level.objects.find((object) => object.itemId === 0x165)!;
+    const modelTextures = repeatedTextures(38);
+    modelTextures[28] = new THREE.Texture();
+    modelTextures[29] = new THREE.Texture();
+    const world = new WorldObjects(level, {
+      ...assets,
+      modelTextures,
+      builtInModels: parseBuiltInModels(new Uint8Array(readFileSync("original/UW/UW.EXE"))),
+    });
+    const root = world.group.children.find((child) => child.userData.object === gravestone) as THREE.Group;
+    const materials = root.children.map((child) => (child as THREE.Mesh).material as THREE.MeshBasicMaterial);
+    expect(materials).toHaveLength(2);
+    expect(materials.filter((material) => material.map === null)).toHaveLength(1);
+    expect(materials.filter((material) => material.map === modelTextures[28 + (gravestone.flags % 2)])).toHaveLength(1);
+  });
+
+  it("preserves the source tile shade on texture-only special geometry", () => {
+    for (const itemId of [0x160, 0x161, 0x164, 0x166, 0x16d, 0x16e, 0x16f, 0x170, 0x17f]) {
+      expect(sourceObjectUsesTileShade(itemId)).toBe(true);
+    }
+    for (const itemId of [0x40, 0x140, 0x150, 0x165]) {
+      expect(sourceObjectUsesTileShade(itemId)).toBe(false);
+    }
+  });
+
+  it("renders shipped force fields through their source heading-aligned tmap path", () => {
+    const level = parseLevel(archive, 8);
+    const world = new WorldObjects(level, assets);
+    const forceFields = world.group.children.filter((child) => (
+      (child.userData.object as LevelObject | undefined)?.itemId === 0x16d
+    ));
+    expect(forceFields.length).toBeGreaterThan(0);
+    expect(forceFields.every((root) => root instanceof THREE.Mesh)).toBe(true);
+    expect(forceFields.every((root) => root.userData.sourceTileShade === true)).toBe(true);
+  });
+
   it("uses the executable's fixed safe point for each sleep-reset tile shape", () => {
     expect(sourceSleepResetTilePosition(TileType.Solid)).toBeUndefined();
     expect(sourceSleepResetTilePosition(TileType.Open)).toEqual({ rawX: 4, rawY: 4 });
@@ -1404,6 +1457,10 @@ describe("category-specific world objects", () => {
     expect(world.animoCount).toBe(2);
     const sprites = world.group.children.filter((child) => child.name === "ANIMO.GR 21-25");
     expect(sprites).toHaveLength(2);
+    expect(sprites.map((sprite) => sprite.userData.sourceShadePosition)).toEqual([
+      { worldX: 30.5, mapY: 30.5, height: 1 },
+      { worldX: 31.5, mapY: 30.5, height: 1 },
+    ]);
     world.update(0.79);
     expect(world.animoCount).toBe(2);
     world.update(0.02);

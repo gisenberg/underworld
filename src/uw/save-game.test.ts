@@ -306,7 +306,7 @@ describe("browser save state", () => {
         fatigue: 52,
         intoxication: 6,
         elapsedGameSeconds: 70000,
-        spellEffects: [["speed", 40]],
+        spellEffects: [["speed", 80]],
         name: "Nystul",
         classIndex: 2,
         gender: 1,
@@ -329,7 +329,7 @@ describe("browser save state", () => {
         },
         knownRunes: Array.from({ length: 24 }, (_value, index) => index < 5),
         activeRunes: [0, 1, 2],
-        activeSpellEffects: [["speed", 40]],
+        activeSpellEffects: [["speed", 40], ["speed", 80], ["luck", 21]],
         panelMode: "inventory",
         musicEnabled: true,
         soundEnabled: false,
@@ -375,6 +375,11 @@ describe("browser save state", () => {
       armageddon: true,
       garamonBuried: true,
     });
+    expect(playerDat.activeSpellEffects).toEqual([
+      { effectId: 0xb2, stability: 2 },
+      { effectId: 0xb2, stability: 4 },
+      { effectId: 0x31, stability: 1 },
+    ]);
     expect(playerDat.inventory).toHaveLength(3);
     expect(playerDat.heldObject).toBeUndefined();
     expect(playerDat.inventorySlots.rightHand).toBe(1);
@@ -457,7 +462,7 @@ describe("browser save state", () => {
       },
       interaction: {
         activeRunes: [0, 1, 2],
-        activeSpellEffects: [["speed", 42]],
+        activeSpellEffects: [["speed", 42], ["speed", 84], ["luck", 21]],
         conversationGlobals: expect.arrayContaining([[1, expect.arrayContaining([7, -1])]]),
         musicEnabled: true,
         soundEnabled: false,
@@ -468,10 +473,11 @@ describe("browser save state", () => {
         moonstoneLevel: 2,
         garamonBuried: true,
         tybalOrbDestroyed: true,
+        armageddon: true,
       },
     });
     expect(restored.player.skills).toEqual(browserSave.player.skills);
-    expect(restored.player.spellEffects).toEqual([["speed", 42]]);
+    expect(restored.player.spellEffects).toEqual([["speed", 42], ["speed", 84], ["luck", 21]]);
     expect(restored.interaction.knownRunes).toEqual(browserSave.interaction.knownRunes);
     expect(restored.interaction.questFlags[12]).toBe(1);
     expect(restored.activationVariables.slice(0, 64)).toEqual(browserSave.activationVariables.slice(0, 64));
