@@ -1290,19 +1290,21 @@ export class PaletteLightingRenderer {
         shader.uniforms.sourceTerrainReducedTextureCutoff = this.terrainReducedTextureCutoffUniform;
       }
       if (terrain && mapped) {
+        // The shade level is evaluated per fragment from the interpolated
+        // view-space position rather than per vertex. Vertex evaluation fed
+        // integer shade levels into triangle interpolation, which drew a
+        // visible seam along the quad diagonal and made a whole face pop one
+        // band whenever a single corner crossed a distance boundary. The
+        // per-fragment form applies the same decoded quantized shade function,
+        // so band edges become iso-distance contours that sweep smoothly.
         shader.vertexShader = `
-          uniform vec3 sourceTerrainShadeProfile;
-          varying float sourceTerrainShadeTimesClipW;
-          varying float sourceTerrainShadeClipW;
-          ${SOURCE_TERRAIN_SHADE_GLSL}
+          varying vec3 sourceTerrainViewPosition;
           ${shader.vertexShader}
         `;
         shader.vertexShader = shader.vertexShader.replace(
           "#include <project_vertex>",
           `#include <project_vertex>
-          float sourceTerrainShade = sourceTerrainVertexShade(mvPosition.xyz);
-          sourceTerrainShadeTimesClipW = sourceTerrainShade * gl_Position.w;
-          sourceTerrainShadeClipW = gl_Position.w;`,
+          sourceTerrainViewPosition = mvPosition.xyz;`,
         );
       }
       if (vertexShaded) {
@@ -1330,8 +1332,9 @@ export class PaletteLightingRenderer {
           varying float sourcePaletteShadeClipW;
         ` : ""}
         ${terrain && mapped ? `
-          varying float sourceTerrainShadeTimesClipW;
-          varying float sourceTerrainShadeClipW;
+          uniform vec3 sourceTerrainShadeProfile;
+          varying vec3 sourceTerrainViewPosition;
+          ${SOURCE_TERRAIN_SHADE_GLSL}
         ` : ""}
         ${shader.fragmentShader}
       `;
@@ -1372,11 +1375,11 @@ export class PaletteLightingRenderer {
               ${vertexShaded
                 ? "floor(clamp(sourcePaletteShadeTimesClipW / sourcePaletteShadeClipW, 0.0, 15.0)) / 255.0"
                 : terrain && mapped
-                  ? `floor(clamp(
-                      sourceTerrainShadeTimesClipW / sourceTerrainShadeClipW,
+                  ? `clamp(
+                      sourceTerrainVertexShade(sourceTerrainViewPosition),
                       0.0,
                       15.0
-                    )) / 255.0`
+                    ) / 255.0`
                   : "0.0"},
               1.0,
               ${terrain ? "sourceTerrainRepresentative / 255.0" : "1.0"}
@@ -1388,7 +1391,7 @@ export class PaletteLightingRenderer {
       if (modelPlaneVisibility) injectSourceModelVisibility(shader);
     };
     material.customProgramCacheKey = () => (
-      `source-palette-index-v7:${isMapped() ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
+      `source-palette-index-v8:${isMapped() ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
       `${modelPlaneVisibility ? "model-plane" : "ordinary"}:${terrain ? "terrain-raster" : "ordinary-raster"}`
     );
     material.needsUpdate = true;

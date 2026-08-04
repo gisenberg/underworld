@@ -21,6 +21,7 @@ Do not report success from a passing test suite, a single screenshot, or a stati
 | Textures shifting during movement | **Diagnosed and fixed.** Same mechanism as the shearing. Needs the user's confirmation in play. |
 | Lighting off in the distance | **Not a defect.** The harsh tile-edged shading at the unlit start is `SHADES.DAT` profile 0 read straight from the executable's data. Confirm with the user before changing anything here; smoothing it is a rejected approach. |
 | Rendering through walls | **Not reproduced.** What was observed at profile 0 in a corridor was a bright floor region and a sprite billboard block, neither confirmed to be geometry drawn through an occluder. Ask the user for a screenshot or a location before spending time here. |
+| Lighting flickery in motion, geometry not uniformly lit (reported 2026-08-04, after the shearing fix) | **Diagnosed and fixed.** Wall and ceiling shade was evaluated per vertex, so triangle interpolation of the quantized levels drew a seam along each quad diagonal and popped a whole face by one band whenever a corner crossed a distance boundary. The same decoded shade function is now applied per fragment from the interpolated view position. Slow-walk wall shade churn fell from bursts of 2 to 17 percent to a steady 0.1 to 0.4 percent. Needs the user's confirmation in play. |
 
 ## The shearing and shifting diagnosis
 

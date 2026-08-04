@@ -187,9 +187,15 @@ Walls and ceilings use transformed vertex shade data and can interpolate or chan
 The current implementation preserves that distinction through `sourceTerrainSurfaceShade`:
 
 - A floor uses the tile shade when it is still rendered as a textured surface.
-- A wall uses its source vertex shade.
-- A ceiling uses its source vertex shade even though its source face identifier shares the horizontal-surface value.
+- A wall uses the source camera-shade function evaluated per fragment.
+- A ceiling does the same even though its source face identifier shares the horizontal-surface value.
 - At the source flat-fill cutoff, the representative texture index and adjusted shade are used.
+
+Wall and ceiling shade was previously evaluated per vertex and interpolated across the triangles.
+Because the shade function returns quantized integer levels, triangle interpolation drew a visible seam along each quad's diagonal, and a whole face popped one band whenever a single corner crossed a distance boundary, which the user reported as flickery, non-uniform lighting.
+The shader now interpolates the view-space position and applies the same decoded quantized shade function per fragment, so band edges are iso-distance contours that sweep smoothly during motion.
+Measured on a 0.005-tile-per-step walk at profile 7, wall shade churn for ownership-stable pixels fell from bursts of 2 to 17 percent to a steady 0.1 to 0.4 percent, and from 5 to 21 percent to under 1.5 percent during slow rotation.
+The exact native interpolation remains untraced (see "Remaining gaps"), so this is a reconstruction chosen for stability, not decoded behaviour.
 
 Hard tile-sized changes on floors may therefore be authentic.
 They should not be smoothed away without native evidence.
@@ -321,6 +327,7 @@ The following experiments were tested and should not be repeated without new sou
 - Smoothing the floor shade field would hide native tile ownership and is not justified by the command stream.
 - Deriving wall V from `(128 - floorHeight) / 32` so the texture repeats vertically. The decoded corner codes assign one complete texture per submitted wall polygon, and the repeat disagreed with the software path's unit-square mapping whenever the raster mode flipped.
 - Reconstructing the wall polygon per fragment (`sourceWallRasterUv`) to emulate the source scanline mapper. Its clipping and scanline walk disagreed with the hardware rasterization of the same triangles and appeared as shear within a face; it was removed together with the per-tile raster-mode flip.
+- Evaluating wall and ceiling shade per vertex and letting the triangles interpolate the quantized levels. The interpolation seam follows the quad diagonal and a whole face pops a band when one corner crosses a distance boundary; the shade function is applied per fragment instead.
 - Moving doors to the doorway tile floor breaks doors whose authored object Z intentionally differs from that tile.
 - Tracing `cs:[bx+6960h]` for mapping behavior. It is a texture unpacker reached only from the sprite command.
 
