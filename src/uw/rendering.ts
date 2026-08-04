@@ -16,6 +16,9 @@ export function sourceRendererProjectionFocal(
 ): { x: number; y: number } {
   return {
     x: focalX * SOURCE_TERRAIN_RENDER_SCALE.x / SOURCE_TERRAIN_RENDER_SCALE.z,
-    y: focalY * SOURCE_TERRAIN_RENDER_SCALE.y / SOURCE_TERRAIN_RENDER_SCALE.z,
+    // The renderer loads the viewport's vertical focal directly. Terrain
+    // height has already been converted into renderer coordinates before the
+    // projection stage, so applying the matrix ratio here scales it twice.
+    y: focalY,
   };
 }

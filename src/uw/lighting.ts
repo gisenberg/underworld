@@ -367,7 +367,7 @@ export function injectSourceTerrainTextureInterpolation(shader: SourceTerrainTex
         (rasterRow + 0.5) / 384.0
       )).r;
       vec2 mappedUv = perspective > 0.5 ? perspectiveUv : sourceAffineUvTimesClipW / sourceAffineClipW;
-      if (sourceRasterPolygonValid > 0.5) {
+      if (sourceRasterPolygonValid > 0.5 && sourceRasterFace > 0.5 && perspective < 0.5) {
         mappedUv = sourceWallRasterUv(mappedUv);
       }
       // The software rasterizer treats archive row zero as texture coordinate zero.

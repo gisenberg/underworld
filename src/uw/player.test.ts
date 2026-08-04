@@ -100,8 +100,8 @@ describe("UW1 character progression", () => {
     expect(SOURCE_CAMERA_FOCAL_X).toBe(0x56);
     expect(SOURCE_CAMERA_FOCAL_Y).toBe(0x38);
     expect(focal.x).toBeCloseTo(88.91070571291407, 12);
-    expect(focal.y).toBeCloseTo(36.70267242758841, 12);
-    expect(camera.fov).toBeCloseTo(113.5147388);
+    expect(focal.y).toBe(56);
+    expect(camera.fov).toBeCloseTo(90);
     expect((1 - forward.y) * 112 / 2).toBeCloseTo(56);
     expect(unitRight.x * 172 / 2).toBeCloseTo(focal.x);
     expect((unitUp.y - forward.y) * 112 / 2).toBeCloseTo(focal.y);

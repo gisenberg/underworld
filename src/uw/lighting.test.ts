@@ -113,7 +113,7 @@ describe("UW1 palette lighting", () => {
     expect(attached.flipY).toBe(true);
   });
 
-  it("uses the complete software-polygon raster for detailed terrain", () => {
+  it("keeps floors stable while using the software-polygon raster for affine walls", () => {
     const shader = {
       vertexShader: "void main() {\n#include <project_vertex>\n}",
       fragmentShader: "void main() {}",
@@ -141,10 +141,10 @@ describe("UW1 palette lighting", () => {
     expect(shader.fragmentShader).toContain("sourceWallClipValue(previous.w, current.w, amount, 1.0)");
     expect(shader.fragmentShader).toContain("verticesA[index].w");
     expect(shader.fragmentShader).toContain("uniform mat4 sourceTerrainView");
-    expect(shader.fragmentShader).toContain("sourceRasterPolygonValid > 0.5");
+    expect(shader.fragmentShader).toContain(
+      "sourceRasterPolygonValid > 0.5 && sourceRasterFace > 0.5 && perspective < 0.5",
+    );
     expect(shader.fragmentShader).toContain("mappedUv = sourceWallRasterUv(mappedUv)");
-    expect(shader.fragmentShader).not.toContain("if (sourceRasterFace > 0.5) mappedUv");
-    expect(shader.fragmentShader).not.toContain("sourceRasterFace > 0.5 && perspective < 0.5");
     expect(shader.fragmentShader).toContain("float polygonMode = floor(sourceRasterPolygonValid + 0.5)");
     expect(shader.fragmentShader).toContain("countA = 3");
     expect(shader.fragmentShader).toContain("float firstRow = floor(firstPoint.y + 65.0 / 65536.0)");
