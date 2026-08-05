@@ -467,8 +467,11 @@ const CHAIN_HANDLE_Y = 121;
 const PANEL_ROTATE_SECONDS = 2.5;
 const COMPASS_X = 113;
 const COMPASS_Y = 132;
-const POWER_X = 124;
-const POWER_Y = 144;
+// The UW1 power gem sits on the left frame edge. UnderworldGodot places its
+// gem rect at 320x200 coordinates (4, 139), and the previous (124, 144) drew
+// it over the compass.
+const POWER_X = 4;
+const POWER_Y = 139;
 const COMPASS_INDICATOR_CENTERS: ReadonlyArray<readonly [number, number]> = [
   [26.02, 13.98], [33.01, 13.99], [40.46, 12.51], [44, 12.01],
   [48.52, 8.5], [46.51, 7.02], [42, 4.5], [33.49, 3.5],

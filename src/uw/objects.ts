@@ -1596,6 +1596,7 @@ function addTmapObject(group: THREE.Group, level: Level, object: LevelObject, as
   const mappingIndex = object.owner < level.wallTextureMap.length ? object.owner : 0;
   const texture = assets.wallTextures[level.wallTextureMap[mappingIndex]!];
   if (!texture) return;
+  const tmapTile = tileAt(level, object.tileX, object.tileY);
   if (addMappedBuiltInModel(
     group,
     object,
@@ -1604,6 +1605,12 @@ function addTmapObject(group: THREE.Group, level: Level, object: LevelObject, as
     assets,
     { terrainShadedObject: true },
     wallAnchoredPosition(object),
+    tmapTile
+      ? {
+          base: tmapTile.floorHeight * HEIGHT_SCALE,
+          top: CEILING_HEIGHT * HEIGHT_SCALE,
+        }
+      : undefined,
   )) return;
 
   const xFraction = object.x > 4 ? object.x + 1 : object.x;
@@ -1874,6 +1881,7 @@ function addMappedBuiltInModel(
   assets: Pick<WorldObjectAssets, "modelTextures" | "palette">,
   options: Omit<BuiltInModelRenderOptions, "mappedTextureOverride"> = {},
   position?: THREE.Vector3,
+  verticalSpan?: { base: number; top: number },
 ): boolean {
   const modelGroup = buildBuiltInModelGroup(model, assets, {
     ...options,
@@ -1881,6 +1889,15 @@ function addMappedBuiltInModel(
   });
   if (!modelGroup) return false;
   modelGroup.position.copy(position ?? objectPosition(object));
+  if (verticalSpan) {
+    // The special tmap panel is a unit-height quad. UnderworldGodot sizes it
+    // to the full floor-to-ceiling wall band, which makes its single texture
+    // line up with the wall texture behind it, so it is stretched over the
+    // owning tile's wall span rather than pinned one unit tall at the packed
+    // object height.
+    modelGroup.position.y = verticalSpan.base;
+    modelGroup.scale.y = Math.max(0.0625, verticalSpan.top - verticalSpan.base);
+  }
   modelGroup.rotation.y = headingAngle(object.heading);
   modelGroup.name = objectName(object);
   modelGroup.userData.object = object;
