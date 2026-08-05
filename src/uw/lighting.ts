@@ -1268,6 +1268,7 @@ export class PaletteLightingRenderer {
   } {
     const sourceWithMap = source as THREE.Material & { map?: THREE.Texture | null };
     const vertexShaded = source.userData.sourcePaletteVertexShade === true;
+    const terrainShadedObject = source.userData.sourceTerrainShadedObject === true;
     const modelPlaneVisibility = source.userData[SOURCE_MODEL_VISIBILITY_KEY] === true;
     const initiallyMapped = sourceWithMap.map !== undefined && sourceWithMap.map !== null;
     const indexMap = {
@@ -1314,7 +1315,9 @@ export class PaletteLightingRenderer {
       shader.uniforms.sourceTerrainRepresentative = terrainRepresentative;
       shader.uniforms.sourcePaletteIndexValid = valid;
       shader.uniforms.sourceTransferMask = maskTransfer;
-      if (terrain && mapped) shader.uniforms.sourceTerrainShadeProfile = this.terrainShadeProfileUniform;
+      if ((terrain || terrainShadedObject) && mapped) {
+        shader.uniforms.sourceTerrainShadeProfile = this.terrainShadeProfileUniform;
+      }
       if (terrain && mapped) shader.uniforms.sourceTerrainTileShades = { value: this.visibleTileShadeTexture };
       if (terrain && mapped) shader.uniforms.sourceTerrainReducedIndexMap = reducedIndexMap;
       if (terrain && mapped) shader.uniforms.sourceTerrainReducedIndexValid = {
@@ -1323,7 +1326,7 @@ export class PaletteLightingRenderer {
       if (terrain && mapped) {
         shader.uniforms.sourceTerrainReducedTextureCutoff = this.terrainReducedTextureCutoffUniform;
       }
-      if (terrain && mapped) {
+      if ((terrain || terrainShadedObject) && mapped) {
         // The shade level is evaluated per fragment from the interpolated
         // view-space position rather than per vertex. Vertex evaluation fed
         // integer shade levels into triangle interpolation, which drew a
@@ -1365,7 +1368,7 @@ export class PaletteLightingRenderer {
           varying float sourcePaletteShadeTimesClipW;
           varying float sourcePaletteShadeClipW;
         ` : ""}
-        ${terrain && mapped ? `
+        ${(terrain || terrainShadedObject) && mapped ? `
           uniform vec3 sourceTerrainShadeProfile;
           varying vec3 sourceTerrainViewPosition;
           ${SOURCE_TERRAIN_SHADE_GLSL}
@@ -1408,7 +1411,7 @@ export class PaletteLightingRenderer {
               exactSourcePaletteIndex / 255.0,
               ${vertexShaded
                 ? "floor(clamp(sourcePaletteShadeTimesClipW / sourcePaletteShadeClipW, 0.0, 15.0)) / 255.0"
-                : terrain && mapped
+                : (terrain || terrainShadedObject) && mapped
                   ? `clamp(
                       sourceTerrainVertexShade(sourceTerrainViewPosition),
                       0.0,
@@ -1425,8 +1428,9 @@ export class PaletteLightingRenderer {
       if (modelPlaneVisibility) injectSourceModelVisibility(shader);
     };
     material.customProgramCacheKey = () => (
-      `source-palette-index-v8:${isMapped() ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
-      `${modelPlaneVisibility ? "model-plane" : "ordinary"}:${terrain ? "terrain-raster" : "ordinary-raster"}`
+      `source-palette-index-v9:${isMapped() ? "mapped" : "flat"}:${vertexShaded ? "vertex-shaded" : "uniform"}:` +
+      `${modelPlaneVisibility ? "model-plane" : "ordinary"}:${terrain ? "terrain-raster" : "ordinary-raster"}:` +
+      `${terrainShadedObject ? "terrain-shaded-object" : "object-shaded"}`
     );
     material.needsUpdate = true;
     return { material, indexMap, reducedIndexMap, paletteIndex, terrainRepresentative, valid, maskTransfer };
@@ -1572,20 +1576,12 @@ export class PaletteLightingRenderer {
             objectHeight = this.sourceObjectPosition.y;
           }
           // Wall-mounted decals - levers, switches, writing, and the special
-          // tmap panels - are drawn by the source as texture-mapped polygons
-          // carrying the terrain's transformed-vertex shade, not as sprites
-          // with the object distance shade. Shading them as objects left them
-          // visibly brighter or darker than the wall they sit on.
+          // tmap panels - shade per fragment with the terrain camera-shade
+          // function through the index pass, so their ownership contribution
+          // is zero: a single per-object level always lands a band brighter
+          // or darker than the wall behind the panel.
           shadeLevel = sourceObjectUsesTerrainShade(object.itemId)
-            ? sourceTerrainVertexShadeLevel(
-                this.profiles[this.lightProfile]!,
-                camera.position.x,
-                -camera.position.z,
-                camera.position.y,
-                position.worldX,
-                position.mapY,
-                objectHeight,
-              )
+            ? 0
             : sourceObjectShadeLevel(
                 this.profiles[this.lightProfile]!,
                 camera.position.x,

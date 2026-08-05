@@ -1563,7 +1563,7 @@ function addDecal(group: THREE.Group, object: LevelObject, assets: WorldObjectAs
     assets.builtInModels[modelIndex],
     texture,
     assets,
-    {},
+    { terrainShadedObject: true },
     wallAnchoredPosition(object),
   )) return;
 
@@ -1602,7 +1602,7 @@ function addTmapObject(group: THREE.Group, level: Level, object: LevelObject, as
     assets.builtInModels[0x16],
     texture,
     assets,
-    {},
+    { terrainShadedObject: true },
     wallAnchoredPosition(object),
   )) return;
 
@@ -1693,6 +1693,13 @@ interface BuiltInModelRenderOptions {
   mappedTextureOverride?: THREE.Texture;
   mappedTextureTransparent?: boolean;
   variableCeilingHeight?: number;
+  /**
+   * Marks the mapped materials so the palette-index pass shades them per
+   * fragment with the terrain camera-shade function. Wall-mounted decals need
+   * this to match the wall behind them exactly; a single per-object level
+   * lands a band brighter or darker.
+   */
+  terrainShadedObject?: boolean;
 }
 
 function buildBuiltInModelGroup(
@@ -1807,6 +1814,7 @@ function buildBuiltInModelGroup(
         side: THREE.DoubleSide,
       });
     if (!texture) material.userData.sourcePaletteIndex = bucket.colorIndex;
+    if (texture && options.terrainShadedObject) material.userData.sourceTerrainShadedObject = true;
     if (bucket.vertexShaded) material.userData.sourcePaletteVertexShade = true;
     if (bucket.planeVisibility) {
       material.userData[SOURCE_MODEL_VISIBILITY_KEY] = true;
