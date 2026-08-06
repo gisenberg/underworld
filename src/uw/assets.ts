@@ -103,13 +103,34 @@ export interface CritterTextures {
   animations: Array<number[] | undefined>;
 }
 
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+/**
+ * Fetches a game asset, retrying transient failures. The boot loads dozens of
+ * files through Promise.all, so without retries a single hosting hiccup - a
+ * 503 from the Pages CDN, a dropped connection - fails the whole game.
+ */
 export async function loadBytes(path: string): Promise<Uint8Array> {
   const assetUrl = `${import.meta.env.BASE_URL}${path.replace(/^\/+/, "")}`;
-  const response = await fetch(assetUrl);
-  if (!response.ok) {
-    throw new Error(`Could not load ${assetUrl}: HTTP ${response.status}`);
+  const attempts = 4;
+  let lastError = new Error(`Could not load ${assetUrl}`);
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    if (attempt > 0) {
+      const backoff = 250 * 2 ** (attempt - 1) + Math.random() * 250;
+      await new Promise((resolve) => setTimeout(resolve, backoff));
+    }
+    let response: Response;
+    try {
+      response = await fetch(assetUrl);
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error(String(error));
+      continue;
+    }
+    if (response.ok) return new Uint8Array(await response.arrayBuffer());
+    lastError = new Error(`Could not load ${assetUrl}: HTTP ${response.status}`);
+    if (!TRANSIENT_HTTP_STATUSES.has(response.status)) break;
   }
-  return new Uint8Array(await response.arrayBuffer());
+  throw lastError;
 }
 
 function createTextures(

@@ -1,3 +1,4 @@
+import { loadBytes } from "./assets";
 import { bitmapTextWidth, parseBitmapFont, type BitmapFont } from "./bitmap-font";
 import { SourceAudio } from "./audio";
 import { CharacterGenerator, type PlayerCharacter } from "./character-generation";
@@ -122,13 +123,6 @@ export function sourceCutsceneCommandEffect(
     return { soundEffect: { soundId: 17, velocityOffset: 0x40 } };
   }
   return {};
-}
-
-async function loadBytes(path: string): Promise<Uint8Array> {
-  const assetUrl = `${import.meta.env.BASE_URL}${path.replace(/^\/+/, "")}`;
-  const response = await fetch(assetUrl);
-  if (!response.ok) throw new Error(`Could not load ${assetUrl}: HTTP ${response.status}`);
-  return new Uint8Array(await response.arrayBuffer());
 }
 
 async function loadPresentationAssets(random: () => number = Math.random): Promise<PresentationAssets> {
