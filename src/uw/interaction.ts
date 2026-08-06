@@ -278,18 +278,32 @@ export function sourcePlayerMovementQuietness(
   return THREE.MathUtils.clamp(quietness, 0, 15);
 }
 
+// The manual's mouse combat: a high cursor slashes, the middle bashes, a low
+// cursor thrusts. Strike indices are [slash, bash, stab] = [0, 1, 2].
 export function sourceAttackStrikeForScreenY(screenY = 0): 0 | 1 | 2 {
   const row = sourceAttackRowForScreenY(screenY);
-  return [2, 0, 1][row] as 0 | 1 | 2;
+  return [2, 1, 0][row] as 0 | 1 | 2;
 }
 
+/**
+ * Vertical swing band for a normalized-device screen Y, zero at the bottom of
+ * the view. The strike volume raises its reach by a third of the attacker's
+ * height per band, so a low click must produce band zero or a floor-height
+ * target such as a rat can never be hit. The previous top-anchored row plus a
+ * one-based segment pushed low and right-of-centre clicks into bands above
+ * the target, and bottom-right clicks swung above the player's own head.
+ */
 export function sourceAttackRowForScreenY(screenY = 0): 0 | 1 | 2 {
-  return THREE.MathUtils.clamp(Math.floor((1 - screenY) * 1.5), 0, 2) as 0 | 1 | 2;
+  return THREE.MathUtils.clamp(Math.floor((screenY + 1) * 1.5), 0, 2) as 0 | 1 | 2;
 }
 
+/**
+ * Swing segment in the same zero-based domain the NPC melee path draws from
+ * `sourceRandomModulo(9)`: column + row * 3, rows from the bottom.
+ */
 export function sourceAttackSegmentForScreenPoint(screenX = 0, screenY = 0): number {
   const column = THREE.MathUtils.clamp(Math.floor((screenX + 1) * 1.5), 0, 2);
-  return 1 + column + sourceAttackRowForScreenY(screenY) * 3;
+  return column + sourceAttackRowForScreenY(screenY) * 3;
 }
 
 export function sourceTextureLookStringIndex(

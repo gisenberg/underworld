@@ -354,16 +354,19 @@ describe("UW1 source object-use rules", () => {
     expect(sourceEquippedSlotTogglesWeapon(0x20)).toBe(false);
   });
 
-  it("selects stab, slash, and bash from the native vertical attack thirds", () => {
-    expect([1, 0, -1].map(sourceAttackRowForScreenY)).toEqual([0, 1, 2]);
-    expect(sourceAttackSegmentForScreenPoint(-1, 1)).toBe(1);
-    expect(sourceAttackSegmentForScreenPoint(0, 0)).toBe(5);
-    expect(sourceAttackSegmentForScreenPoint(1, -1)).toBe(9);
-    expect(sourceAttackStrikeForScreenY(1)).toBe(2);
-    expect(sourceAttackStrikeForScreenY(0.4)).toBe(2);
-    expect(sourceAttackStrikeForScreenY(0)).toBe(0);
-    expect(sourceAttackStrikeForScreenY(-0.4)).toBe(1);
-    expect(sourceAttackStrikeForScreenY(-1)).toBe(1);
+  it("selects slash, bash, and stab from the manual's vertical attack thirds", () => {
+    // Rows count from the bottom of the view so band zero is a low swing.
+    expect([1, 0, -1].map(sourceAttackRowForScreenY)).toEqual([2, 1, 0]);
+    // Segments share the NPC swing domain of 0 through 8.
+    expect(sourceAttackSegmentForScreenPoint(-1, -1)).toBe(0);
+    expect(sourceAttackSegmentForScreenPoint(0, 0)).toBe(4);
+    expect(sourceAttackSegmentForScreenPoint(1, 1)).toBe(8);
+    // A high cursor slashes, the middle bashes, a low cursor thrusts.
+    expect(sourceAttackStrikeForScreenY(1)).toBe(0);
+    expect(sourceAttackStrikeForScreenY(0.4)).toBe(0);
+    expect(sourceAttackStrikeForScreenY(0)).toBe(1);
+    expect(sourceAttackStrikeForScreenY(-0.4)).toBe(2);
+    expect(sourceAttackStrikeForScreenY(-1)).toBe(2);
   });
 
   it("maps native wall and floor texture look strings", () => {
